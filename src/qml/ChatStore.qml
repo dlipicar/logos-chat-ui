@@ -99,7 +99,7 @@ QtObject {
     property bool debugDataShown: false
     onDebugDataShownChanged: {
         if (root.backend && root.ready)
-            root.backend.setDebugDataShown(root.debugDataShown);
+            root.backend.setDebugDataShown({ shown: root.debugDataShown });
     }
 
     // Short connectivity label for the account card.
@@ -132,7 +132,7 @@ QtObject {
         if (!root.ready || !root.backend)
             return;
         if (root.debugDataShown)
-            root.backend.setDebugDataShown(true);
+            root.backend.setDebugDataShown({ shown: true });
         if (!root._initRequested && root.chatStatus === root.statusStopped) {
             root._initRequested = true;
             root.backend.initChat({});
@@ -146,29 +146,30 @@ QtObject {
     }
 
     // Actions. Discrete effects, so imperative here is appropriate.
+    // Pass named parameter objects so argument binding is independent of canonical CBOR field order.
     function selectConversation(conversationId) {
         if (backend)
-            backend.selectConversation(conversationId);
+            backend.selectConversation({ conversation_id: conversationId });
     }
     function sendMessage(conversationId, text) {
         if (backend && conversationId !== "")
-            backend.sendMessage(conversationId, text);
+            backend.sendMessage({ conversation_id: conversationId, content: text });
     }
     function createConversation(address) {
         if (backend)
-            backend.createConversation(address);
+            backend.createConversation({ peer_address: address });
     }
     function createGroup(name, description) {
         if (backend)
-            backend.createGroupConversation(name, description);
+            backend.createGroupConversation({ name: name, description: description });
     }
     function addMembers(conversationId, addresses) {
         if (backend && conversationId !== "")
-            backend.addGroupMembers(conversationId, addresses);
+            backend.addGroupMembers({ conversation_id: conversationId, peer_addresses: addresses });
     }
     function saveMyAccountName(name) {
         if (backend)
-            backend.saveMyAccountName(name);
+            backend.saveMyAccountName({ name: name });
     }
     function refreshLogRuns() {
         if (backend)
@@ -180,11 +181,11 @@ QtObject {
     }
     function setConversationNickname(conversationId, nickname) {
         if (backend && conversationId !== "")
-            backend.setConversationNickname(conversationId, nickname);
+            backend.setConversationNickname({ conversation_id: conversationId, nickname: nickname });
     }
     function deleteConversation(conversationId) {
         if (backend && conversationId !== "")
-            backend.deleteConversation(conversationId);
+            backend.deleteConversation({ conversation_id: conversationId });
     }
 
     property Connections _bridgeSignals: Connections {
