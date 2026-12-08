@@ -1,0 +1,339 @@
+; -- metadata --
+_module = "chat_ui_backend"
+
+; chat_ui_backend: Sandboxed Qt-free C++20 UI backend for Logos Chat
+; (`logos-chat-ui` on `logos-core-nim` / `logos-sdk-cpp`).
+;
+; Runs inside `logos-module-host` with `placement: "direct"` (or sandboxed with
+; `permissions: []`). Communicates exclusively with `chat_module` v1 over
+; authorized Logos Core Runtime routes.
+;
+; Conformance:
+;   - [BC-C3] / IFC §1.5: All `*_event` declarations have map-valued bodies,
+;     <= 128 ASCII bytes, and zero `_sensitive` fields.
+;   - Uses `lcn_ui_model.cddl` (`CborListSource` / `CborListModel`) for all three
+;     reactive list models: `conversations`, `messages`, and `members`.
+;   - Uses `get_view_state` + `view_state_changed_event` for `DynamicReplica`
+;     reactive QML property synthesis.
+
+; -- common types --
+
+chat_ui.failure = {
+  code: tstr .size (1..64),
+  ? detail: tstr .size (1..1024),
+}
+
+chat_ui.log_run = {
+  writer: tstr .size (1..64),
+  label: tstr .size (0..128),
+  size_label: tstr .size (0..64),
+  total_files: uint32,
+  path: tstr .size (0..4096),
+  paths: tstr .size (0..65536),
+  stamp: tstr .size (0..64),
+  current: bool,
+}
+
+chat_ui.error_entry = {
+  when: tstr .size (0..32),
+  message: tstr .size (0..2048),
+  count: uint32,
+}
+
+; -- view state (LogosCborReplica reactive properties) --
+
+chat_ui.get_view_state_request = {}
+
+chat_ui.get_view_state_response = {
+  chat_status: uint32,
+  delivery_adopted: bool,
+  delivery_preset: tstr .size (0..128),
+  my_address: tstr .size (0..256),
+  my_label: tstr .size (0..64),
+  my_initials: tstr .size (0..16),
+  my_account_name: tstr .size (0..256),
+  my_account_name_saving: bool,
+  my_account_name_problem: tstr .size (0..1024),
+  current_conversation_id: tstr .size (0..256),
+  loaded_conversation_id: tstr .size (0..256),
+  current_is_group: bool,
+  current_display_name: tstr .size (0..512),
+  current_description: tstr .size (0..1024),
+  current_avatar_initials: tstr .size (0..16),
+  current_avatar_ramp: uint32,
+  num_members: uint32,
+  num_pending_members: uint32,
+  current_peer_address: tstr .size (0..256),
+  current_peer_label: tstr .size (0..64),
+  current_history_only: bool,
+  current_protocol: tstr .size (0..64),
+  log_dir: tstr .size (0..4096),
+  log_runs: [* chat_ui.log_run],
+  errors: [* chat_ui.error_entry],
+  debug_data_json: tstr .size (0..262144),
+  debug_data_shown: bool,
+}
+
+chat_ui.view_state_changed_event = {
+  ? chat_status: uint32,
+  ? delivery_adopted: bool,
+  ? delivery_preset: tstr .size (0..128),
+  ? my_address: tstr .size (0..256),
+  ? my_label: tstr .size (0..64),
+  ? my_initials: tstr .size (0..16),
+  ? my_account_name: tstr .size (0..256),
+  ? my_account_name_saving: bool,
+  ? my_account_name_problem: tstr .size (0..1024),
+  ? current_conversation_id: tstr .size (0..256),
+  ? loaded_conversation_id: tstr .size (0..256),
+  ? current_is_group: bool,
+  ? current_display_name: tstr .size (0..512),
+  ? current_description: tstr .size (0..1024),
+  ? current_avatar_initials: tstr .size (0..16),
+  ? current_avatar_ramp: uint32,
+  ? num_members: uint32,
+  ? num_pending_members: uint32,
+  ? current_peer_address: tstr .size (0..256),
+  ? current_peer_label: tstr .size (0..64),
+  ? current_history_only: bool,
+  ? current_protocol: tstr .size (0..64),
+  ? log_dir: tstr .size (0..4096),
+  ? log_runs: [* chat_ui.log_run],
+  ? errors: [* chat_ui.error_entry],
+  ? debug_data_json: tstr .size (0..262144),
+  ? debug_data_shown: bool,
+}
+
+; -- reactive list models (lcn_ui_model.cddl + CborListSource) --
+
+; 1. Conversations list (sorted active-first, then newest-first by last_activity)
+chat_ui.conversation_row = {
+  conversation_id: tstr .size (1..256),
+  display_name: tstr .size (0..512),
+  last_activity: uint64,
+  unread_total: uint32,
+  is_group: bool,
+  last_activity_display: tstr .size (0..64),
+  preview: tstr .size (0..640),
+  description: tstr .size (0..1024),
+  avatar_initials: tstr .size (0..16),
+  avatar_ramp: uint32,
+  history_only: bool,
+  peer_label: tstr .size (0..64),
+}
+
+chat_ui.conversations_snapshot_request = {
+  ? offset: uint32,
+  ? limit: uint32,
+}
+
+chat_ui.conversations_snapshot_response = {
+  revision: uint64,
+  total: uint32,
+  rows: [* chat_ui.conversation_row],
+}
+
+chat_ui.conversations_delta_op =
+  { op: "reset", rows: [* chat_ui.conversation_row], total: uint32 } /
+  { op: "insert", index: uint32, rows: [* chat_ui.conversation_row] } /
+  { op: "update", index: uint32, rows: [* chat_ui.conversation_row], ? changed_fields: [* lcn_ui.field_name] } /
+  lcn_ui.remove_op
+
+chat_ui.conversations_delta_event = {
+  prev_revision: uint64,
+  new_revision: uint64,
+  ops: [* chat_ui.conversations_delta_op],
+}
+
+; 2. Messages list (newest-first, for BottomToTop thread ListView)
+chat_ui.message_row = {
+  sender: tstr .size (0..256),
+  content: tstr .size (0..65536),
+  timestamp: uint64,
+  is_me: bool,
+  same_sender_as_previous: bool,
+  show_day_separator: bool,
+  day_label: tstr .size (0..64),
+  time_display: tstr .size (0..64),
+  avatar_initials: tstr .size (0..16),
+  avatar_ramp: uint32,
+  delivered: bool,
+  sender_name: tstr .size (0..256),
+}
+
+chat_ui.messages_snapshot_request = {
+  ? offset: uint32,
+  ? limit: uint32,
+}
+
+chat_ui.messages_snapshot_response = {
+  revision: uint64,
+  total: uint32,
+  rows: [* chat_ui.message_row],
+}
+
+chat_ui.messages_delta_op =
+  { op: "reset", rows: [* chat_ui.message_row], total: uint32 } /
+  { op: "insert", index: uint32, rows: [* chat_ui.message_row] } /
+  { op: "update", index: uint32, rows: [* chat_ui.message_row], ? changed_fields: [* lcn_ui.field_name] } /
+  lcn_ui.remove_op
+
+chat_ui.messages_delta_event = {
+  prev_revision: uint64,
+  new_revision: uint64,
+  ops: [* chat_ui.messages_delta_op],
+}
+
+; 3. Group members roster
+chat_ui.member_row = {
+  address: tstr .size (0..256),
+  label: tstr .size (0..64),
+  is_self: bool,
+  pending: bool,
+  avatar_initials: tstr .size (0..16),
+  avatar_ramp: uint32,
+  account_name: tstr .size (0..256),
+}
+
+chat_ui.members_snapshot_request = {
+  ? offset: uint32,
+  ? limit: uint32,
+}
+
+chat_ui.members_snapshot_response = {
+  revision: uint64,
+  total: uint32,
+  rows: [* chat_ui.member_row],
+}
+
+chat_ui.members_delta_op =
+  { op: "reset", rows: [* chat_ui.member_row], total: uint32 } /
+  { op: "insert", index: uint32, rows: [* chat_ui.member_row] } /
+  { op: "update", index: uint32, rows: [* chat_ui.member_row], ? changed_fields: [* lcn_ui.field_name] } /
+  lcn_ui.remove_op
+
+chat_ui.members_delta_event = {
+  prev_revision: uint64,
+  new_revision: uint64,
+  ops: [* chat_ui.members_delta_op],
+}
+
+; -- one-shot events --
+
+chat_ui.send_failed_event = {
+  conversation_id: tstr .size (1..256),
+  content: tstr .size (0..65536),
+}
+
+chat_ui.error_event = {
+  message: tstr .size (1..2048),
+}
+
+chat_ui.my_account_name_saved_event = {
+  name: tstr .size (0..256),
+}
+
+; -- actions --
+
+chat_ui.init_chat_request = {
+  ? delivery_preset: tstr .size (0..128),
+  ? log_level: tstr .size (0..32),
+}
+
+chat_ui.init_chat_response =
+  { initialized: bool, chat_status: uint32 } /
+  { failure: chat_ui.failure }
+
+chat_ui.create_conversation_request = {
+  peer_address: tstr .size (0..256),
+}
+
+chat_ui.create_conversation_response =
+  { convo_id: tstr .size (0..256) } /
+  { failure: chat_ui.failure }
+
+chat_ui.create_group_conversation_request = {
+  name: tstr .size (0..256),
+  description: tstr .size (0..1024),
+}
+
+chat_ui.create_group_conversation_response =
+  { convo_id: tstr .size (0..256) } /
+  { failure: chat_ui.failure }
+
+chat_ui.add_group_members_request = {
+  conversation_id: tstr .size (0..256),
+  peer_addresses: [* tstr .size (0..256)],
+}
+
+chat_ui.add_group_members_response =
+  { added: bool } /
+  { failure: chat_ui.failure }
+
+chat_ui.send_message_request = {
+  conversation_id: tstr .size (0..256),
+  content: tstr .size (0..65536),
+}
+
+chat_ui.send_message_response =
+  { sent: bool } /
+  { failure: chat_ui.failure }
+
+chat_ui.select_conversation_request = {
+  conversation_id: tstr .size (0..256),
+}
+
+chat_ui.select_conversation_response =
+  { selected: bool } /
+  { failure: chat_ui.failure }
+
+chat_ui.save_my_account_name_request = {
+  name: tstr .size (0..256),
+}
+
+chat_ui.save_my_account_name_response =
+  { saved: bool } /
+  { failure: chat_ui.failure }
+
+chat_ui.refresh_members_request = {}
+
+chat_ui.refresh_members_response =
+  { num_members: uint32, num_pending_members: uint32 } /
+  { failure: chat_ui.failure }
+
+chat_ui.refresh_session_logs_request = {}
+
+chat_ui.refresh_session_logs_response =
+  { total_runs: uint32 } /
+  { failure: chat_ui.failure }
+
+chat_ui.refresh_debug_data_request = {}
+
+chat_ui.refresh_debug_data_response =
+  { loaded: bool } /
+  { failure: chat_ui.failure }
+
+chat_ui.set_debug_data_shown_request = {
+  shown: bool,
+}
+
+chat_ui.set_debug_data_shown_response = {
+  shown: bool,
+}
+
+chat_ui.set_conversation_nickname_request = {
+  conversation_id: tstr .size (1..256),
+  nickname: tstr .size (0..256),
+}
+
+chat_ui.set_conversation_nickname_response =
+  { updated: bool } /
+  { failure: chat_ui.failure }
+
+chat_ui.delete_conversation_request = {
+  conversation_id: tstr .size (1..256),
+}
+
+chat_ui.delete_conversation_response =
+  { deleted: bool } /
+  { failure: chat_ui.failure }
