@@ -7,8 +7,8 @@ import Logos.Controls
 
 // Explainer shown before members are listed: the commit is asynchronous, so new
 // members take about two minutes to appear. Open it, and connect
-// confirmed() — it carries whether the user ticked "Don't show this again", so the
-// caller can persist that and skip the dialog next time. Standalone: instantiate
+// confirmed() — it carries whether the user ticked "Don't show this again until
+// restart", so the caller can skip the dialog while the view runs. Standalone: instantiate
 // with no context, open(), and read the signal.
 LogosDialog {
     id: root
@@ -58,7 +58,7 @@ LogosDialog {
 
         LogosCheckbox {
             id: dontShowAgain
-            text: qsTr("Don't show this again")
+            text: qsTr("Don't show this again until restart")
         }
     }
 }

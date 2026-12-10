@@ -1,5 +1,4 @@
 import QtQuick
-import QtCore
 import QtQuick.Layouts
 
 import Logos.Theme
@@ -332,10 +331,11 @@ Rectangle {
         }
     }
 
-    // Persisted UI preferences.
-    Settings {
+    // UI preferences, kept while the view runs. Not persisted: Basecamp's view
+    // host refuses QtCore (its Settings reaches outside the view's folder), and
+    // a refused import stops the whole file.
+    QtObject {
         id: chatPrefs
-        category: "chat_ui"
         property bool memberAddExplained: false
     }
 }
