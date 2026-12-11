@@ -192,6 +192,19 @@
               echo "PASSED chat-ui-qml-syntax-check" | tee -a "$out/qmllint.txt"
             '';
 
+          # [G1035; Fable C6] Text a person wrote stays in memory: the view neither logs nor stores,
+          # and the backend writes no file. The script checks its own rules first.
+          noStoredTextCheck = pkgs.runCommand "chat-ui-no-stored-text-check"
+            {
+              nativeBuildInputs = [ pkgs.python3 ];
+            }
+            ''
+              set -euo pipefail
+              mkdir -p $out
+              python3 ${./tools/check_no_stored_text.py} --self-test | tee "$out/report.txt"
+              python3 ${./tools/check_no_stored_text.py} ${./src} | tee -a "$out/report.txt"
+            '';
+
           lgxVerifyCheck = pkgs.runCommand "chat-ui-lgx-verify-check" { } ''
             set -euo pipefail
             mkdir -p $out
@@ -227,11 +240,13 @@
             lcn-conform = chatUiLgx.backendModule.conformCheck;
             unit-tests = unitTests;
             qml-syntax = qmlSyntaxCheck;
+            no-stored-text = noStoredTextCheck;
             default = pkgs.runCommand "logos-chat-ui-all-checks" { } ''
               mkdir -p $out
               cat "${lgxVerifyCheck}/report.txt" > "$out/report.txt"
               cat "${unitTests}/report.txt" >> "$out/report.txt"
               cat "${qmlSyntaxCheck}/qmllint.txt" >> "$out/report.txt"
+              cat "${noStoredTextCheck}/report.txt" >> "$out/report.txt"
             '';
           };
         };
