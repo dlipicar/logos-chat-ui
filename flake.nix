@@ -64,6 +64,27 @@
 
           lcnUiModelCddl = "${logos-view-module}/contracts/lcn_ui_model.cddl";
 
+          # [G1035; §6, §7] Logos.View's tools, from the view runtime input: logos-qt-gen (T2's types),
+          # logos-qml-check (T1) and the Logos.Testing QML plugin (the QML tests).
+          viewRuntime = import "${logos-view-module-runtime}/nix/default.nix" { inherit pkgs logosSdkCpp; };
+
+          # chat_ui_backend's description, made here and not taken from the lgx package, so the QML
+          # checks do not wait on the package's own steps [IMPL].
+          chatUiDescribed = pkgs.runCommand "chat-ui-backend-described" { nativeBuildInputs = [ lcnCommon ]; } ''
+            set -euo pipefail
+            mkdir -p $out
+            lcn-common describe --supporting:${lcnUiModelCddl} --out:$out ${./contracts/chat_ui_backend.cddl} >/dev/null
+            test -s $out/chat_ui_backend.lcnbd
+          '';
+
+          # [§5 item 5, §7 T2] Logos.View's types for chat_ui_backend, for qmllint: Logos/View/{qmldir,
+          # logos_view.qmltypes}. A contract the view runtime would refuse gets none.
+          viewTypes = pkgs.runCommand "chat-ui-view-types" { nativeBuildInputs = [ viewRuntime ]; } ''
+            set -euo pipefail
+            logos-qt-gen ${chatUiDescribed}/chat_ui_backend.lcnbd --view --out-dir $out >/dev/null
+            test -s $out/Logos/View/logos_view.qmltypes
+          '';
+
           # Frozen `chat_module` v1 client headers + embedded `logos.schema_response` CBOR
           clientHeaders = pkgs.runCommand "chat-ui-client-headers"
             {
@@ -205,6 +226,104 @@
               python3 ${./tools/check_no_stored_text.py} ${./src} | tee -a "$out/report.txt"
             '';
 
+          qtDeclarative = pkgs.qt6.qtdeclarative;
+
+          # [G1035; §7 T1] logos-qml-check over the app's QML and JS: no `logos` identifier, no old
+          # name, nothing the view host refuses; the test QML with --tests. The control: a planted
+          # `logos.module(…)` in a copy is reported, and nothing else is.
+          qmlCheck = pkgs.runCommand "chat-ui-qml-check" { nativeBuildInputs = [ viewRuntime ]; } ''
+            set -euo pipefail
+            mkdir -p $out
+            logos-qml-check ${./src/qml}
+            echo "src/qml: no findings" | tee "$out/report.txt"
+            logos-qml-check --tests ${./tests/view}
+            echo "tests/view (--tests): no findings" | tee -a "$out/report.txt"
+            cp -R ${./src/qml} control
+            chmod -R u+w control
+            printf '%s\n' 'import QtQuick' 'QtObject {' '    readonly property var backend: logos.module("chat_ui_backend")' '}' > control/Planted.qml
+            if logos-qml-check control > control.log 2>&1; then
+              echo "qml-check: the planted logos.module(…) was not reported" >&2
+              exit 1
+            fi
+            if ! grep -q 'Planted.qml:.*\[logos\]' control.log || grep '\[' control.log | grep -vq 'Planted.qml:'; then
+              echo "qml-check: the control failed for another reason:" >&2
+              cat control.log >&2
+              exit 1
+            fi
+            echo "control: $(grep -c 'Planted.qml:' control.log) findings, all in the planted file" | tee -a "$out/report.txt"
+            echo "PASSED chat-ui-qml-check" | tee -a "$out/report.txt"
+          '';
+
+          # [G1035; §7 T2] qmllint against chat_ui_backend's Logos.View types, with unqualified,
+          # missing-property and import as errors, over the QML that imports no design-system module:
+          # the store and its parts. The views import Logos.Theme and Logos.Controls, which no input of
+          # this flake provides, so they are not linted here; instead none of them may import
+          # Logos.View or read Backend, so the store stays the one reader of the surface [§6]. The
+          # control: Backend.chat_status in a copy of the store fails, and the error names it.
+          qmlLint = pkgs.runCommand "chat-ui-qml-lint" { nativeBuildInputs = [ qtDeclarative ]; } ''
+            set -euo pipefail
+            mkdir -p $out
+            cp -R ${./src/qml} qml
+            chmod -R u+w qml
+            linted=()
+            for f in qml/*.qml; do
+              if grep -Eq '^import Logos\.(Theme|Controls|Icons|Layouts)' "$f"; then
+                if grep -Eq '^import Logos\.View|(^|[^A-Za-z0-9_.])Backend[[:space:]]*\.' "$f"; then
+                  echo "qml-lint: $f reads Logos.View, which only the store does" >&2
+                  exit 1
+                fi
+              else
+                linted+=("$f")
+              fi
+            done
+            printf '%s\n' "''${linted[@]}" | grep -qx 'qml/ChatStore.qml'
+            set -- -I ${qtDeclarative}/lib/qt-6/qml -I ${viewTypes} --unqualified error --missing-property error --import error
+            qmllint "$@" "''${linted[@]}" 2>&1 | tee "$out/report.txt"
+            echo "linted: ''${linted[*]}" | tee -a "$out/report.txt"
+            cp -R qml control
+            sed -i 's/Backend\.chatStatus/Backend.chat_status/' control/ChatStore.qml
+            grep -q 'Backend\.chat_status' control/ChatStore.qml
+            if qmllint "$@" control/ChatStore.qml > control.log 2>&1; then
+              echo "qml-lint: Backend.chat_status passed qmllint" >&2
+              exit 1
+            fi
+            if ! grep -q 'chat_status' control.log; then
+              echo "qml-lint: the control failed for another reason:" >&2
+              cat control.log >&2
+              exit 1
+            fi
+            echo "control: Backend.chat_status refused" | tee -a "$out/report.txt"
+            echo "PASSED chat-ui-qml-lint" | tee -a "$out/report.txt"
+          '';
+
+          # [G1035; §5 item 7] The store's QML tests under Logos.Testing: a FakeBackend built from
+          # chat_ui_backend's description, no daemon and no lgx package. W2's check reads every method
+          # of the contract from contract_methods.js, generated here from the CDDL.
+          qmlTests = pkgs.runCommand "chat-ui-qml-tests" { nativeBuildInputs = [ qtDeclarative ]; } ''
+            set -euo pipefail
+            mkdir -p $out work/src work/tests
+            cp -R ${./src/qml} work/src/qml
+            cp -R ${./tests/view} work/tests/view
+            chmod -R u+w work
+            cp ${chatUiDescribed}/chat_ui_backend.lcnbd work/tests/view/
+            methods=$(grep -oE '^chat_ui\.[a-z_]+_(request|response)' ${./contracts/chat_ui_backend.cddl} \
+              | sed -E 's/^chat_ui\.//; s/_(request|response)$//' | sort -u | sed 's/.*/"&"/' | paste -sd, -)
+            test -n "$methods"
+            {
+              echo '.pragma library'
+              echo '// Generated from contracts/chat_ui_backend.cddl: each method by its wire name.'
+              echo "var methods = [$methods];"
+            } > work/tests/view/contract_methods.js
+            export QT_QPA_PLATFORM=offscreen
+            export QML_IMPORT_PATH=${qtDeclarative}/lib/qt-6/qml
+            export QT_PLUGIN_PATH=${pkgs.qt6.qtbase}/lib/qt-6/plugins
+            export HOME=$TMPDIR
+            qmltestrunner -platform offscreen -import ${viewRuntime}/lib/qt-6/qml -input work/tests/view 2>&1 \
+              | tee "$out/report.txt"
+            grep -Eq '^Totals: [0-9]+ passed, 0 failed' "$out/report.txt"
+            grep -q 'W2Control::test_theCheckCatchesALeak' "$out/report.txt"
+          '';
+
           lgxVerifyCheck = pkgs.runCommand "chat-ui-lgx-verify-check" { } ''
             set -euo pipefail
             mkdir -p $out
@@ -233,7 +352,7 @@
           packages = {
             logos-chat-ui = chatUiLgx;
             default = chatUiLgx;
-            inherit clientHeaders contractRoot;
+            inherit clientHeaders contractRoot viewTypes;
           };
           checks = {
             lgx-verify = lgxVerifyCheck;
@@ -241,12 +360,18 @@
             unit-tests = unitTests;
             qml-syntax = qmlSyntaxCheck;
             no-stored-text = noStoredTextCheck;
+            qml-check = qmlCheck;
+            qml-lint = qmlLint;
+            qml-tests = qmlTests;
             default = pkgs.runCommand "logos-chat-ui-all-checks" { } ''
               mkdir -p $out
               cat "${lgxVerifyCheck}/report.txt" > "$out/report.txt"
               cat "${unitTests}/report.txt" >> "$out/report.txt"
               cat "${qmlSyntaxCheck}/qmllint.txt" >> "$out/report.txt"
               cat "${noStoredTextCheck}/report.txt" >> "$out/report.txt"
+              cat "${qmlCheck}/report.txt" >> "$out/report.txt"
+              cat "${qmlLint}/report.txt" >> "$out/report.txt"
+              cat "${qmlTests}/report.txt" >> "$out/report.txt"
             '';
           };
         };
