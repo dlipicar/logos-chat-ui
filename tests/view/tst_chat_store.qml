@@ -36,6 +36,11 @@ TestCase {
         signalName: "cleared"
     }
     SignalSpy {
+        id: gaveUp
+        target: store.drafts
+        signalName: "gaveUp"
+    }
+    SignalSpy {
         id: errorSpy
         target: store
         signalName: "errorOccurred"
@@ -282,13 +287,50 @@ TestCase {
         compare(draftCleared.count, 1);
         compare(draftCleared.signalArguments[0][0], "d1");
 
-        const calls = fake.calls("sendMessageAsTyped");
+        const calls = fake.calls("sendMessageAsTyped").filter(c => c.conversationId === "d1");
         compare(calls.length, 4);
-        for (const c of calls) {
-            compare(c.conversationId, "d1");
+        for (const c of calls)
             compare(c.content, "hello there");
-        }
         verify(!store.drafts.submit("d1"), "nothing left to send");
+    }
+
+    // [IMPL] An answer that never comes: the fake holds sendMessageAsTyped and does not answer. After
+    // the bound the send is given up, the draft is still there and can be sent again; the late answer
+    // to the first send, when it comes, changes nothing.
+    function test_aSendNeverAnswered() {
+        const bound = store.drafts.answerTimeoutMs;
+        store.drafts.answerTimeoutMs = 300;
+        draftCleared.clear();
+        gaveUp.clear();
+        store.drafts.setDraft("n1", "anyone there?");
+        fake.hold("sendMessageAsTyped");
+        const before = fake.callCount("sendMessageAsTyped");
+        verify(store.drafts.submit("n1"));
+        verify(store.drafts.sending("n1"));
+        wait(100);
+        verify(store.drafts.sending("n1"), "still waiting inside the bound");
+        tryVerify(() => !store.drafts.sending("n1"), 3000);
+        compare(gaveUp.count, 1);
+        compare(gaveUp.signalArguments[0][0], "n1");
+        compare(store.drafts.draft("n1"), "anyone there?");
+
+        // Sent again, and still held: the late answer to the first send says it went, and the second
+        // fails. Only the second counts, so the draft stays.
+        verify(store.drafts.submit("n1"));
+        tryVerify(() => fake.callCount("sendMessageAsTyped") === before + 2);
+        fake.answerOnce("sendMessageAsTyped", {
+            sent: true
+        });
+        fake.fail("sendMessageAsTyped", {
+            code: "send-failed"
+        });
+        fake.release("sendMessageAsTyped");
+        tryVerify(() => !store.drafts.sending("n1"));
+        wait(50);
+        compare(store.drafts.draft("n1"), "anyone there?");
+        compare(draftCleared.count, 0);
+        compare(gaveUp.count, 1);
+        store.drafts.answerTimeoutMs = bound;
     }
 
     function test_eventsRelayed() {
