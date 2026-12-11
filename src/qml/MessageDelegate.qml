@@ -10,7 +10,12 @@ import Logos.Controls
 Item {
     id: root
 
-    required property string content
+    // chat_module's seq for the message, as decimal text: the key its text is
+    // read by [G1035].
+    required property string seq
+    // The message's text, fetched by seq with getMessageTextsToShow and set by
+    // the thread from the store [G1035]; empty until it arrives.
+    property string content: ""
     required property bool isMe
     // Clock time for the bubble, formatted by the model.
     required property string timeDisplay

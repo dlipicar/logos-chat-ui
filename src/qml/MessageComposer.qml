@@ -4,10 +4,11 @@ import QtQuick.Layouts
 import Logos.Theme
 import Logos.Controls
 
-// The thread composer: one field on a pill with the send action at its end,
-// sharing the trim/guard/clear contract the thread relies on. Enter sends;
-// Shift+Enter inserts a newline. The field grows with its content up to
-// maxLines, then scrolls internally. Emits submitted() with the trimmed text.
+// The thread composer: one field on a pill with the send action at its end.
+// Enter sends; Shift+Enter inserts a newline. The field grows with its content
+// up to maxLines, then scrolls internally. Emits submitted() with the trimmed
+// text and leaves the field as it is: the caller clears it once the send was
+// answered, and keeps it when the send failed [G1035].
 Rectangle {
     id: root
 
@@ -17,6 +18,8 @@ Rectangle {
     // External gate (connectivity, a selected conversation, ...). The button is
     // additionally disabled while the trimmed text is empty.
     property bool submitEnabled: true
+    // A send is under way: the text stays as it is until it is answered.
+    property bool sending: false
     property alias text: field.text
 
     signal submitted(string text)
@@ -44,14 +47,13 @@ Rectangle {
     QtObject {
         id: d
 
-        // Emit the trimmed text and clear. No-op when gated off or empty, so
-        // neither Enter nor the button can submit blank input.
+        // Emit the trimmed text. No-op when gated off, sending or empty, so
+        // neither Enter nor the button can submit blank input or send twice.
         function submit() {
             const value = field.text.trim();
-            if (value === "" || !root.submitEnabled)
+            if (value === "" || !root.submitEnabled || root.sending)
                 return;
             root.submitted(value);
-            field.text = "";
         }
     }
 
@@ -80,6 +82,7 @@ Rectangle {
             LogosTextArea {
                 id: field
                 enabled: root.submitEnabled
+                readOnly: root.sending
                 placeholderText: root.submitEnabled ? root.placeholder : root.disabledPlaceholder
                 // The pill is the field's surface; the control's own would draw
                 // a second one inside it.
@@ -112,7 +115,7 @@ Rectangle {
             iconSize: 18
             iconSource: Qt.resolvedUrl("send.png")
             iconColor: Theme.palette.backgroundBlack
-            enabled: root.submitEnabled && field.text.trim() !== ""
+            enabled: root.submitEnabled && !root.sending && field.text.trim() !== ""
             Accessible.role: Accessible.Button
             Accessible.name: qsTr("Send")
             onClicked: d.submit()

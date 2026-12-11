@@ -14,6 +14,8 @@ Rectangle {
     id: root
 
     required property var conversationModel
+    // Where the rows' texts come from [G1035].
+    required property ChatStore store
     required property string currentConversationId
     // Delivery's node runs, online or offline; enables New chat.
     required property bool running
@@ -146,7 +148,11 @@ Rectangle {
             }
 
             delegate: ConversationDelegate {
+                id: row
                 width: ListView.view.width
+                title: root.store?.conversationTitle(row.conversationId, row.peerName, row.peerLabel) ?? ""
+                preview: root.store?.conversationPreview(row.conversationId) ?? ""
+                previewKnown: root.store?.conversationTextsKnown(row.conversationId) ?? false
                 currentConversationId: root.currentConversationId
                 onActivated: function (conversation) {
                     root.conversationSelected(conversation);

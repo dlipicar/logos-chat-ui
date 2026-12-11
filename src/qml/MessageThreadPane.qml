@@ -8,8 +8,9 @@ import Logos.Controls
 
 // The message thread: a header naming the conversation, the message list (newest
 // at the bottom, natively bottom-anchored) and the composer, or a notice in its
-// place for a conversation that cannot be sent into. Data in via properties,
-// the composed message out via messageSubmitted.
+// place for a conversation that cannot be sent into. Data in via properties;
+// the composed message goes out through the drafts, which keep it until
+// sendMessageAsTyped answers [G1035].
 Rectangle {
     id: root
 
@@ -22,6 +23,10 @@ Rectangle {
     // and unnamed groups.
     property string description: ""
     required property string conversationId
+    // The composer's drafts, which send them [G1035].
+    required property ComposerDrafts drafts
+    // The messages' texts by seq, read with getMessageTextsToShow [G1035].
+    required property TextsCache messageTexts
     // The conversation's avatar identity, from the store.
     property string avatarInitials: ""
     property int avatarRamp: 0
@@ -47,7 +52,6 @@ Rectangle {
     // only GroupV3 does.
     property bool tracksDelivery: false
 
-    signal messageSubmitted(string text)
     // Requests the conversation's details; emitted from the header's toggle.
     signal detailsRequested
 
@@ -56,9 +60,8 @@ Rectangle {
 
     // Per-conversation composer drafts, restored on switch so an unsent message
     // is never carried into (or sent to) a different conversation.
-    property var _drafts: ({})
     onConversationIdChanged: {
-        composer.text = root._drafts[root.conversationId] || "";
+        composer.text = root.drafts?.draft(root.conversationId) ?? "";
         // Opening a conversation is asking to write in it.
         if (root.conversationId !== "")
             composer.takeFocus();
@@ -73,11 +76,13 @@ Rectangle {
             graceTimer.restart();
     }
 
-    // Put a message the backend refused back in the composer, unless the user
-    // has already started typing the next one.
-    function restoreFailedSend(conversationId, content) {
-        if (conversationId === root.conversationId && composer.text === "")
-            composer.text = content;
+    // A message that went leaves the composer; one that did not stays in it.
+    Connections {
+        target: root.drafts
+        function onCleared(conversationId: string) {
+            if (conversationId === root.conversationId)
+                composer.text = "";
+        }
     }
 
     // Exposed for the exchange doc-test's inspector hooks.
@@ -172,7 +177,9 @@ Rectangle {
                 }
 
                 delegate: MessageDelegate {
+                    id: message
                     width: ListView.view.width
+                    content: root.messageTexts?.value(message.seq) ?? ""
                     groupContext: root.currentIsGroup
                     tracksDelivery: root.tracksDelivery
                     onContextMenuRequested: function (text) {
@@ -241,16 +248,15 @@ Rectangle {
             // nothing selected is not the same as having no connection.
             disabledPlaceholder: root.running ? qsTr("Select a conversation to start chatting") : qsTr("Chat not connected")
             submitEnabled: root.running && root.hasConversation
+            sending: root.drafts?.sending(root.conversationId) ?? false
             onSubmitted: function (text) {
                 // From wherever the user had scrolled to: at the newest end, the
                 // list keeps the sent message in view when it lands.
                 threadList.positionViewAtBeginning();
-                root.messageSubmitted(text);
+                root.drafts?.submit(root.conversationId);
             }
-            // Persist the in-progress text (and clear it after a send, when the
-            // field empties) against the current conversation.
-            onTextChanged: if (root.conversationId !== "")
-                root._drafts[root.conversationId] = composer.text
+            // Keep the in-progress text against the current conversation.
+            onTextChanged: root.drafts?.setDraft(root.conversationId, composer.text)
         }
 
         LogosNotice {

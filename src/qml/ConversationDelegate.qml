@@ -5,14 +5,14 @@ import Logos.Theme
 import Logos.Controls
 
 // A conversation row: an avatar, the name, a preview, a relative last-activity
-// label and an unread-count badge. Delegate roles bind by name; set
-// currentConversationId and connect activated(). Focus ring when
-// keyboard-focused, highlight when current.
+// label and an unread-count badge. Delegate roles bind by name; the texts (title
+// and preview) come from the store, which reads them with
+// getConversationTextsToShow [G1035]. Set currentConversationId and connect
+// activated(). Focus ring when keyboard-focused, highlight when current.
 LogosItemDelegate {
     id: root
 
     required property string conversationId
-    required property string displayName
     required property bool isGroup
     // Avatar identity, computed by the model: the peer's for a direct
     // conversation, else from the conversation id.
@@ -22,33 +22,37 @@ LogosItemDelegate {
     readonly property int unreadCount: root.unreadTotal
     // Relative last-activity label, formatted by the model.
     required property string lastActivityDisplay
-    // Truncated last-message content shown under the name.
-    required property string preview
-    // The group's shared description, carried so a selection can be rendered
-    // from the row itself.
-    required property string description
     // From a previous session, kept for its history only.
     required property bool historyOnly
-    // A direct conversation's peer as its short address, for the header a
-    // selection draws; empty for a group.
+    // A direct conversation's peer: its published display name (empty when none
+    // is known) and its short address; both empty for a group.
+    required property string peerName
     required property string peerLabel
+    // The row's title [G1035]: its fetched display name, else peerName, else
+    // peerLabel; set by the list from the store.
+    property string title: root.peerName !== "" ? root.peerName : root.peerLabel
+    // Truncated last-message text shown under the name, fetched like the title,
+    // and whether the fetch answered, so "no messages" is not shown before it
+    // did.
+    property string preview: ""
+    property bool previewKnown: false
     // The open conversation, so this row highlights when it is the current one.
     property string currentConversationId: ""
 
     // Carries the row's own data, so a view can render the selection before the
-    // backend has switched to it.
+    // backend has switched to it. No shown text rides along: the view asks the
+    // store for the title by id [G1035; Fable W2].
     signal activated(var conversation)
 
     // What this row is, as one value: everything a view needs to draw it as the
     // open conversation.
     readonly property var conversation: ({
             conversationId: root.conversationId,
-            displayName: root.displayName,
-            description: root.description,
             isGroup: root.isGroup,
             avatarInitials: root.avatarInitials,
             avatarRamp: root.avatarRamp,
             historyOnly: root.historyOnly,
+            peerName: root.peerName,
             peerLabel: root.peerLabel
         })
 
@@ -69,7 +73,7 @@ LogosItemDelegate {
 
     Accessible.role: Accessible.ListItem
     Accessible.name: {
-        const base = isGroup ? qsTr("Group %1").arg(displayName) : displayName;
+        const base = isGroup ? qsTr("Group %1").arg(title) : title;
         if (historyOnly)
             return qsTr("%1, from a previous session").arg(base);
         return unreadCount > 0 ? qsTr("%1, %2 unread").arg(base).arg(unreadCount) : base;
@@ -95,7 +99,7 @@ LogosItemDelegate {
             spacing: Theme.spacing.tiny
 
             LogosText {
-                text: root.displayName
+                text: root.title
                 textFormat: Text.PlainText
                 color: root.historyOnly ? Theme.palette.textSecondary : Theme.palette.text
                 font.pixelSize: Theme.typography.primaryText
@@ -109,11 +113,11 @@ LogosItemDelegate {
             LogosText {
                 objectName: "previewLabel"
                 //: Placeholder in a conversation row that has no messages yet
-                text: root.preview !== "" ? root.preview : qsTr("No messages yet")
+                text: root.preview !== "" ? root.preview : root.previewKnown ? qsTr("No messages yet") : ""
                 textFormat: Text.PlainText
                 color: root.unread ? Theme.palette.textSecondary : Theme.palette.textTertiary
                 font.pixelSize: Theme.typography.secondaryText
-                font.italic: root.preview === ""
+                font.italic: root.previewKnown && root.preview === ""
                 elide: Text.ElideRight
                 Layout.fillWidth: true
             }

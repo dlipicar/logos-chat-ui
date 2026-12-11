@@ -5,8 +5,8 @@ import Logos.Theme
 
 
 // Entry view (basecamp-app.cbor `main_qml = "Main.qml"`). Instantiates ChatStore,
-// which is the sole reader of the host `logos` context property, and composes the
-// panes, wiring their signals to the store's actions.
+// the sole reader of Logos.View's Backend [G1035; §6], and composes the panes,
+// wiring their signals to the store's actions.
 Rectangle {
     id: root
     implicitWidth: 1000
@@ -16,14 +16,15 @@ Rectangle {
     // The row the user just picked, carrying its own data so the sidebar and the
     // header move in the same frame as the click instead of waiting for the
     // backend. It stops applying as soon as the backend reports that
-    // conversation loaded, from when on the store is the truth again.
+    // conversation loaded, from when on the store is the truth again. Its title
+    // and description are the store's, by id [G1035].
     property var pendingSelection: null
 
     readonly property var optimisticSelection: root.pendingSelection && store.loadedConversationId !== root.pendingSelection.conversationId ? root.pendingSelection : null
 
     readonly property string selectedConversationId: root.optimisticSelection ? root.optimisticSelection.conversationId : store.currentConversationId
-    readonly property string selectedDisplayName: root.optimisticSelection ? root.optimisticSelection.displayName : store.currentDisplayName
-    readonly property string selectedDescription: root.optimisticSelection ? root.optimisticSelection.description : store.currentDescription
+    readonly property string selectedTitle: root.optimisticSelection ? store.conversationTitle(root.optimisticSelection.conversationId, root.optimisticSelection.peerName, root.optimisticSelection.peerLabel) : store.currentTitle
+    readonly property string selectedDescription: root.optimisticSelection ? store.conversationDescription(root.optimisticSelection.conversationId) : store.currentDescription
     readonly property bool selectedIsGroup: root.optimisticSelection ? root.optimisticSelection.isGroup : store.currentIsGroup
     readonly property string selectedAvatarInitials: root.optimisticSelection ? root.optimisticSelection.avatarInitials : store.currentAvatarInitials
     readonly property int selectedAvatarRamp: root.optimisticSelection ? root.optimisticSelection.avatarRamp : store.currentAvatarRamp
@@ -80,9 +81,6 @@ Rectangle {
             if (!root.errorsOnScreen)
                 root.unseenErrorCount += 1;
         }
-        function onSendFailed(conversationId, content) {
-            threadPane.restoreFailedSend(conversationId, content);
-        }
         function onMyAccountNameSaved() {
             accountCard.editingName = false;
         }
@@ -118,6 +116,7 @@ Rectangle {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
                     conversationModel: store.conversationModel
+                    store: store
                     currentConversationId: root.selectedConversationId
                     running: store.running
                     onConversationSelected: function (conversation) {
@@ -157,12 +156,14 @@ Rectangle {
                 Layout.fillHeight: true
                 messageModel: store.messageModel
                 currentIsGroup: root.selectedIsGroup
-                title: root.selectedDisplayName
+                title: root.selectedTitle
                 titleLabel: root.selectedPeerLabel
                 description: root.selectedDescription
                 avatarInitials: root.selectedAvatarInitials
                 avatarRamp: root.selectedAvatarRamp
                 conversationId: root.selectedConversationId
+                drafts: store.drafts
+                messageTexts: store.messageTexts
                 memberModel: store.memberModel
                 memberCount: store.memberCount
                 detailsShown: root.detailsShown
@@ -172,11 +173,6 @@ Rectangle {
                 ready: root.selectionLoaded
                 historyOnly: root.selectedHistoryOnly
                 tracksDelivery: store.currentTracksDelivery
-                // To the conversation on screen, which the backend may not have
-                // switched to yet.
-                onMessageSubmitted: function (text) {
-                    store.sendMessage(root.selectedConversationId, text);
-                }
                 onDetailsRequested: root.detailsShown = !root.detailsShown
             }
 
@@ -270,7 +266,7 @@ Rectangle {
             errors: store.errors
             runs: store.logRuns
             logDir: store.logDir
-            conversationName: root.selectedConversationId !== "" ? root.selectedDisplayName : ""
+            conversationName: root.selectedConversationId !== "" ? root.selectedTitle : ""
             historyOnly: root.selectedHistoryOnly
             debugData: store.debugData
             onRefreshRequested: store.refreshDebugData()
