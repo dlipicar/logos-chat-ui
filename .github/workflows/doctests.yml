@@ -143,9 +143,6 @@ jobs:
           # Chat does not choose the delivery network: it is the `preset` field of
           # delivery_module's own configuration (`delivery.configuration`), in the
           # deployment these runs start.
-          # chat_module creates its delivery node from this file instead of the
-          # preset. Empty counts as unset.
-          LOGOS_CHAT_DELIVERY_CONFIG_PATH: ${{ env.FLEET_DIR && format('{0}/delivery.json', env.FLEET_DIR) || '' }}
         run: |
           # The exchange and group specs mark their live sections `platform:
           # linux`, so the macOS leg skips them.

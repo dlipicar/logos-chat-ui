@@ -84,15 +84,17 @@ the same `--user-dir`, a window has the same address and name.
 | Variable | Purpose |
 |---|---|
 | `LOGOS_USER_DIR` | The standalone app's session directory, for when setting it by environment is easier than by flag. `--user-dir` wins over it. |
-| `LOGOS_CHAT_CONTACT_REGISTRY_URL` | Contact registry the chat module publishes to and resolves accounts from, `https://devnet.chat-kc.logos.co` when unset. |
 | `QML_INSPECTOR_PORT` | Only needed when attaching the [logos-qt-mcp](https://github.com/logos-co/logos-qt-mcp) inspector to drive an instance programmatically (default 3768); give each a distinct one then. Interactive use does not need it. |
 
 Chat does not choose the delivery network. It is set in `delivery_module`'s own
 configuration, in the deployment: the `preset` field of `delivery.configuration`
-(for example `logos.dev`).
+(for example `logos.dev`). The contact registry the chat module publishes to and
+resolves accounts from is `contact_registry_url` in `chat_module`'s own
+configuration (`https://devnet.chat-kc.logos.co` when unset).
 
-Each node joins the `logos.test` Waku fleet and publishes its key package during
-init, so this needs internet and ~5-20s per window to reach **Online**. Then
+Each node joins its deployment's delivery network and publishes its key package
+once the contact registry answers, so this needs internet and ~5-20s per window
+to reach **Online**. Then
 copy one window's address from its account card and paste it into another
 (**New chat > Direct message** for a 1:1, or **New chat > Group** then the members
 panel for a group). For
@@ -159,9 +161,9 @@ requires an RLN chain that has no Windows build.
   (the real two-party round-trip, captured) and
   [Run the automated group-chat test](doctests/chat-ui-group.test.yaml)
   (a real three-party group, with a missed message fetched from Store, captured).
-  Their pull-request runs join the local delivery fleet the chat module's own
-  doc-tests use, through `LOGOS_CHAT_DELIVERY_CONFIG_PATH`, and a nightly run
-  joins `logos.dev`.
+  They are not yet updated for the reworked chat module: they do not set
+  `delivery_module`'s configuration, so their runs do not reach the local
+  delivery fleet the chat module's own doc-tests use.
 
   Enabling the report links is a one-time repo setup: Settings -> Pages ->
   "Deploy from a branch", branch `gh-pages` / `(root)` (the CI publish-report
