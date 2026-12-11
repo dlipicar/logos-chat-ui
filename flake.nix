@@ -86,6 +86,10 @@
           # logos-qml-check (T1) and the Logos.Testing QML plugin (the QML tests).
           viewRuntime = import "${logos-view-module-runtime}/nix/default.nix" { inherit pkgs logosSdkCpp; };
 
+          # [G1035; Fable's design-system input decision D1, D2] The design system's QML modules, as
+          # source: the checks' import path. No package derivation names it.
+          designSystemQml = "${logos-design-system}/src/qml";
+
           # chat_ui_backend's description, made here and not taken from the lgx package, so the QML
           # checks do not wait on the package's own steps [IMPL].
           chatUiDescribed = pkgs.runCommand "chat-ui-backend-described" { nativeBuildInputs = [ lcnCommon ]; } ''
@@ -272,32 +276,33 @@
             echo "PASSED chat-ui-qml-check" | tee -a "$out/report.txt"
           '';
 
-          # [G1035; §7 T2] qmllint against chat_ui_backend's Logos.View types, with unqualified,
-          # missing-property and import as errors, over the QML that imports no design-system module:
-          # the store and its parts. The views import Logos.Theme and Logos.Controls, which no input of
-          # this flake provides, so they are not linted here; instead none of them may import
-          # Logos.View or read Backend, so the store stays the one reader of the surface [§6]. The
-          # control: Backend.chat_status in a copy of the store fails, and the error names it.
+          # [G1035; §7 T2; Fable's design-system input decision D4] qmllint over all of the app's QML,
+          # against chat_ui_backend's Logos.View types and the design system's QML source, with
+          # unqualified, missing-property and import as errors. The store stays the one reader of the
+          # surface [§6]: no file that imports a design-system module may import Logos.View or read
+          # Backend, which qmllint alone would allow. Two controls, each failing with an error that
+          # names what was planted: Backend.chat_status in a copy of the store, and an unknown
+          # property on a design-system control (a LogosText) in a copy of a view.
           qmlLint = pkgs.runCommand "chat-ui-qml-lint" { nativeBuildInputs = [ qtDeclarative ]; } ''
             set -euo pipefail
             mkdir -p $out
             cp -R ${./src/qml} qml
             chmod -R u+w qml
-            linted=()
+            views=0
             for f in qml/*.qml; do
               if grep -Eq '^import Logos\.(Theme|Controls|Icons|Layouts)' "$f"; then
+                views=$((views + 1))
                 if grep -Eq '^import Logos\.View|(^|[^A-Za-z0-9_.])Backend[[:space:]]*\.' "$f"; then
                   echo "qml-lint: $f reads Logos.View, which only the store does" >&2
                   exit 1
                 fi
-              else
-                linted+=("$f")
               fi
             done
-            printf '%s\n' "''${linted[@]}" | grep -qx 'qml/ChatStore.qml'
-            set -- -I ${qtDeclarative}/lib/qt-6/qml -I ${viewTypes} --unqualified error --missing-property error --import error
-            qmllint "$@" "''${linted[@]}" 2>&1 | tee "$out/report.txt"
-            echo "linted: ''${linted[*]}" | tee -a "$out/report.txt"
+            test "$views" -gt 0
+            set -- -I ${qtDeclarative}/lib/qt-6/qml -I ${viewTypes} -I ${designSystemQml} --unqualified error --missing-property error --import error
+            qmllint "$@" qml/*.qml 2>&1 | tee "$out/report.txt"
+            echo "linted: $(ls qml/*.qml | wc -l | tr -d ' ') files, $views of them views on the design system; none reads Logos.View" | tee -a "$out/report.txt"
+
             cp -R qml control
             sed -i 's/Backend\.chatStatus/Backend.chat_status/' control/ChatStore.qml
             grep -q 'Backend\.chat_status' control/ChatStore.qml
@@ -306,11 +311,24 @@
               exit 1
             fi
             if ! grep -q 'chat_status' control.log; then
-              echo "qml-lint: the control failed for another reason:" >&2
+              echo "qml-lint: the store's control failed for another reason:" >&2
               cat control.log >&2
               exit 1
             fi
             echo "control: Backend.chat_status refused" | tee -a "$out/report.txt"
+
+            sed -i 's/^\( *\)objectName: "previewLabel"$/&\n\1plantedUnknownProperty: 1/' control/ConversationDelegate.qml
+            grep -q 'plantedUnknownProperty: 1' control/ConversationDelegate.qml
+            if qmllint "$@" control/ConversationDelegate.qml > control-view.log 2>&1; then
+              echo "qml-lint: the unknown property on LogosText passed qmllint" >&2
+              exit 1
+            fi
+            if ! grep -q 'plantedUnknownProperty.*missing-property' control-view.log; then
+              echo "qml-lint: the view's control failed for another reason:" >&2
+              cat control-view.log >&2
+              exit 1
+            fi
+            echo "control: an unknown property on a design-system control refused" | tee -a "$out/report.txt"
             echo "PASSED chat-ui-qml-lint" | tee -a "$out/report.txt"
           '';
 
