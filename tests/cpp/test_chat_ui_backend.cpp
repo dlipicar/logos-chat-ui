@@ -1168,43 +1168,114 @@ void test_chat_module_contract_root_nonzero() {
     CHECK(any_nonzero);
 }
 
+// A hand-made Runtime for the C ABI test. Its `call` refuses `establish_route` inline with the code a
+// run sets, as lcn-conform's refusing binding does (conform-route-refusal decision, §2-§4); every
+// other operation is one the backend must not reach while it has no route, and is counted.
 struct CabiHarness {
-    // The engine's worker publishes too, so the list is read and written under `mu`.
+    // The engine's worker publishes and calls too, so these are read and written under `mu`.
     static inline std::mutex mu;
     static inline std::vector<std::pair<std::string, std::vector<std::uint8_t>>> published_events;
+    static inline std::vector<std::chrono::steady_clock::time_point> refusals;
+    static inline std::vector<std::string> unexpected;  // operations or methods not served
 
+    static inline std::atomic<logos_error_code_t> refusal_code{LOGOS_ERR_NOT_READY};
+    static inline std::atomic<int> inside{0};            // threads inside a Runtime Control operation
+    static inline std::atomic<bool> destroyed{false};    // `_destroy` has returned
+    static inline std::atomic<int> after_destroy{0};     // operations that came after it
 
-    static logos_result_t stub_call(const logos_runtime_control_binding_t*, const char*,
-                                    const std::uint8_t*, std::size_t, std::uint8_t**, std::size_t*) {
+    static void reset(logos_error_code_t code) {
+        std::lock_guard<std::mutex> lock(mu);
+        published_events.clear();
+        refusals.clear();
+        unexpected.clear();
+        refusal_code = code;
+        inside = 0;
+        destroyed = false;
+        after_destroy = 0;
+    }
+
+    static std::size_t refused() {
+        std::lock_guard<std::mutex> lock(mu);
+        return refusals.size();
+    }
+
+    struct Inside {
+        Inside() {
+            ++inside;
+            if (destroyed) ++after_destroy;
+        }
+        ~Inside() { --inside; }
+    };
+
+    static logos_result_t not_served(const char* what) {
+        std::lock_guard<std::mutex> lock(mu);
+        unexpected.emplace_back(what);
         return logos_result_t{LOGOS_ERR_NOT_READY, nullptr, nullptr, 0};
     }
-    static void stub_release_resp(const logos_runtime_control_binding_t*, std::uint8_t*, std::size_t) {}
+
+    // [§2, B3, B4] Outputs cleared first; a request read before it is refused; the Runtime's code.
+    static logos_result_t stub_call(const logos_runtime_control_binding_t*, const char* method,
+                                    const std::uint8_t* params, std::size_t params_len, std::uint8_t** out,
+                                    std::size_t* out_len) {
+        const Inside in;
+        if (out) *out = nullptr;
+        if (out_len) *out_len = 0;
+        if (!out || !out_len) return logos_result_t{LOGOS_ERR_INVALID_PARAMS, "null output", nullptr, 0};
+        if (!method || std::string_view(method) != "establish_route") {
+            return not_served(method ? method : "call(null)");
+        }
+        if (!params || params_len == 0 || !::logos::sdk::cbor::decode(std::span(params, params_len)).has_value()) {
+            return logos_result_t{LOGOS_ERR_INVALID_PARAMS, "establish_route request does not decode", nullptr, 0};
+        }
+        const logos_error_code_t code = refusal_code;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            refusals.push_back(std::chrono::steady_clock::now());
+        }
+        return logos_result_t{code,
+                              code == LOGOS_ERR_NOT_READY ? "no selected provider is ready"
+                                                          : "not authorised to reach a provider",
+                              nullptr, 0};
+    }
+    static void stub_release_resp(const logos_runtime_control_binding_t*, std::uint8_t*, std::size_t) {
+        const Inside in;
+        (void)not_served("release_response");
+    }
     static logos_result_t stub_sub(const logos_runtime_control_binding_t*, const char*,
                                    logos_event_handler_t, void*, logos_subscription_id_t*) {
-        return logos_result_t{LOGOS_ERR_NOT_READY, nullptr, nullptr, 0};
+        const Inside in;
+        return not_served("subscribe");
     }
     static logos_result_t stub_unsub(const logos_runtime_control_binding_t*, logos_subscription_id_t) {
-        return logos_result_t{LOGOS_OK, nullptr, nullptr, 0};
+        const Inside in;
+        return not_served("unsubscribe");
     }
     static logos_result_t stub_mat(const logos_runtime_control_binding_t*, const char*,
                                    const std::uint8_t[32], const std::uint8_t*, std::size_t,
                                    logos_route_handle_t*) {
-        return logos_result_t{LOGOS_ERR_NOT_READY, nullptr, nullptr, 0};
+        const Inside in;
+        return not_served("materialize_route");
     }
     static logos_result_t stub_conn(const logos_runtime_control_binding_t*, const std::uint8_t*, std::size_t,
                                     const std::uint8_t[32], logos_runtime_control_binding_t*) {
-        return logos_result_t{LOGOS_ERR_NOT_READY, nullptr, nullptr, 0};
+        const Inside in;
+        return not_served("connect_remote");
     }
-    static void stub_rel(logos_runtime_control_binding_t*) {}
+    static void stub_rel(logos_runtime_control_binding_t*) {
+        const Inside in;
+        (void)not_served("release");
+    }
     static logos_result_t stub_prep(const logos_runtime_control_binding_t*, const char*,
                                     const std::uint8_t*, std::size_t,
                                     const logos_async_options_t*, const logos_async_callbacks_t*,
                                     logos_async_call_t*) {
-        return logos_result_t{LOGOS_ERR_NOT_READY, nullptr, nullptr, 0};
+        const Inside in;
+        return not_served("prepare_call");
     }
     static logos_result_t stub_obs(const logos_runtime_control_binding_t*,
                                    logos_subscription_end_handler_t, void*) {
-        return logos_result_t{LOGOS_OK, nullptr, nullptr, 0};
+        const Inside in;
+        return not_served("observe_subscription_end");
     }
     static logos_result_t stub_caller(const logos_invocation_context_t*, logos_caller_view_t* out) {
         static const char kRt[] = "test-rt";
@@ -1230,12 +1301,38 @@ struct CabiHarness {
     }
 };
 
-void test_c_abi_dlopen_contract(const char* lib_path) {
-    std::cout << "[5/5] Testing C ABI dlopen lifecycle & CBOR dispatch on " << lib_path << "...\n";
-    {
-        std::lock_guard<std::mutex> lock(CabiHarness::mu);
-        CabiHarness::published_events.clear();
+using CabiDispatchFn = logos_result_t (*)(void*, const char*, const std::uint8_t*, std::size_t, std::uint8_t**,
+                                          std::size_t*);
+using CabiFreeFn = void (*)(void*, std::uint8_t*);
+
+// [§4 checks 2, 3] A valid request answers LOGOS_OK within the deadline with a declared response: a
+// failure arm is fine, the shared NOT_READY, INVALID_PARAMS or METHOD_NOT_FOUND is not (RUNTIME
+// l.613-616: waiting for chat_module is the backend's own state).
+template <class Resp, class Req>
+Resp dispatch_declared(CabiDispatchFn dispatch, CabiFreeFn free_fn, void* inst, const char* method, const Req& req,
+                       bool marked_req = false, bool marked_resp = false) {
+    auto enc = ::logos::sdk::encode(req, marked_req);
+    CHECK(enc.has_value());
+    std::uint8_t* out_ptr = nullptr;
+    std::size_t out_len = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    const logos_result_t r = dispatch(inst, method, enc->data(), enc->size(), &out_ptr, &out_len);
+    const auto took = std::chrono::steady_clock::now() - t0;
+    if (r.code != LOGOS_OK) {
+        std::cerr << method << " answered status " << static_cast<int>(r.code) << "\n";
     }
+    CHECK(r.code == LOGOS_OK);
+    CHECK(took < std::chrono::seconds(2));
+    CHECK(out_ptr != nullptr && out_len > 0);
+    auto dec = ::logos::sdk::decode<Resp>(std::span(out_ptr, out_len), marked_resp);
+    CHECK(dec.has_value());
+    free_fn(inst, out_ptr);
+    return std::move(*dec);
+}
+
+// [§4] One run of the refusal row, with `code` as the Runtime's answer to establish_route.
+void run_cabi_with_refusal(const char* lib_path, logos_error_code_t code) {
+    CabiHarness::reset(code);
     void* handle = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         std::cerr << "dlopen failed: " << dlerror() << "\n";
@@ -1243,14 +1340,11 @@ void test_c_abi_dlopen_contract(const char* lib_path) {
     }
 
     using InitFn = logos_result_t (*)(const logos_module_init_input_t*, void**);
-    using DispatchFn = logos_result_t (*)(void*, const char*, const std::uint8_t*, std::size_t,
-                                          std::uint8_t**, std::size_t*);
-    using FreeFn = void (*)(void*, std::uint8_t*);
     using DestroyFn = void (*)(void*);
 
     auto fn_init = reinterpret_cast<InitFn>(dlsym(handle, "logos_chat_ui_backend_MODULE_init"));
-    auto fn_dispatch = reinterpret_cast<DispatchFn>(dlsym(handle, "logos_chat_ui_backend_MODULE_dispatch"));
-    auto fn_free = reinterpret_cast<FreeFn>(dlsym(handle, "logos_chat_ui_backend_MODULE_free"));
+    auto fn_dispatch = reinterpret_cast<CabiDispatchFn>(dlsym(handle, "logos_chat_ui_backend_MODULE_dispatch"));
+    auto fn_free = reinterpret_cast<CabiFreeFn>(dlsym(handle, "logos_chat_ui_backend_MODULE_free"));
     auto fn_destroy = reinterpret_cast<DestroyFn>(dlsym(handle, "logos_chat_ui_backend_MODULE_destroy"));
     CHECK(fn_init && fn_dispatch && fn_free && fn_destroy);
 
@@ -1285,146 +1379,181 @@ void test_c_abi_dlopen_contract(const char* lib_path) {
     init_in.state_dir = nullptr;
     init_in.invocation_access = logos_invocation_access_t{&inv_ctx, &CabiHarness::stub_current};
 
-    // [G1035] The backend starts in `_init`, and `_init` waits on nothing: with no chat_module
-    // provider it returns at once, and the engine keeps asking from its worker.
+    // [§4 check 1] The backend starts in `_init`, and `_init` waits on nothing [G1035; Fable C5].
     void* inst = nullptr;
     const auto t0 = std::chrono::steady_clock::now();
     logos_result_t ir = fn_init(&init_in, &inst);
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
     CHECK(ir.code == LOGOS_OK && inst != nullptr);
 
-    const std::uint8_t empty_map[] = {0xa0};
+    // The worker asks for chat_module's route, and is refused.
+    for (int waited = 0; waited < 5000 && CabiHarness::refused() == 0u; waited += 5) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(CabiHarness::refused() >= 1u);
 
-    // 1. get_view_state
+    // [§4 checks 2, 3] Every declared method, with a valid request, while the route is refused.
     {
-        std::uint8_t* out_ptr = nullptr;
-        std::size_t out_len = 0;
-        logos_result_t cr = fn_dispatch(inst, "get_view_state", empty_map, sizeof(empty_map), &out_ptr, &out_len);
-        CHECK(cr.code == LOGOS_OK && out_ptr != nullptr && out_len > 0);
-        auto dec = ::logos::sdk::decode<::chat_ui::Get_view_state_response>(std::span(out_ptr, out_len));
-        CHECK(dec.has_value());
-        CHECK(dec->chat_status == chat_ui_backend::kStatusInitialising);
-        fn_free(inst, out_ptr);
+        const auto vs = dispatch_declared<::chat_ui::Get_view_state_response>(fn_dispatch, fn_free, inst,
+                                                                              "get_view_state",
+                                                                              ::chat_ui::Get_view_state_request{});
+        CHECK(vs.chat_status == chat_ui_backend::kStatusInitialising);
+        CHECK(dispatch_declared<::chat_ui::Conversations_snapshot_response>(
+                  fn_dispatch, fn_free, inst, "conversations_snapshot", ::chat_ui::Conversations_snapshot_request{})
+                  .total == 0u);
+        CHECK(dispatch_declared<::chat_ui::Messages_snapshot_response>(fn_dispatch, fn_free, inst,
+                                                                       "messages_snapshot",
+                                                                       ::chat_ui::Messages_snapshot_request{})
+                  .total == 0u);
+        CHECK(dispatch_declared<::chat_ui::Members_snapshot_response>(fn_dispatch, fn_free, inst,
+                                                                      "members_snapshot",
+                                                                      ::chat_ui::Members_snapshot_request{})
+                  .total == 0u);
+
+        ::chat_ui::Get_message_texts_to_show_request texts_req;
+        texts_req.conversation_id = "c-x";
+        texts_req.seqs = {1u};
+        with_ok(dispatch_declared<::chat_ui::Get_message_texts_to_show_response>(
+                    fn_dispatch, fn_free, inst, "get_message_texts_to_show", texts_req, false, true),
+                [](const auto& ok) { CHECK(ok.texts.empty()); });
+        texts_req.seqs.clear();  // out of bounds: a declared failure
+        CHECK(get_failure(dispatch_declared<::chat_ui::Get_message_texts_to_show_response>(
+                              fn_dispatch, fn_free, inst, "get_message_texts_to_show", texts_req, false, true))
+                  .code == "invalid-argument");
+
+        ::chat_ui::Get_conversation_texts_to_show_request ctexts_req;
+        ctexts_req.conversation_ids = {"c-x"};
+        with_ok(dispatch_declared<::chat_ui::Get_conversation_texts_to_show_response>(
+                    fn_dispatch, fn_free, inst, "get_conversation_texts_to_show", ctexts_req, false, true),
+                [](const auto& ok) { CHECK(ok.conversations.empty()); });
+
+        ::chat_ui::Create_conversation_request dm_req;
+        dm_req.peer_address = "0x1234";
+        CHECK(get_failure(dispatch_declared<::chat_ui::Create_conversation_response>(
+                              fn_dispatch, fn_free, inst, "create_conversation", dm_req))
+                  .code == "not-online");
+
+        ::chat_ui::Create_group_conversation_as_typed_request grp_req;
+        grp_req.name = "Group";
+        CHECK(get_failure(dispatch_declared<::chat_ui::Create_group_conversation_as_typed_response>(
+                              fn_dispatch, fn_free, inst, "create_group_conversation_as_typed", grp_req, true))
+                  .code == "not-online");
+
+        ::chat_ui::Add_group_members_request add_req;
+        add_req.conversation_id = "c-x";
+        add_req.peer_addresses = {"0x1"};
+        CHECK(get_failure(dispatch_declared<::chat_ui::Add_group_members_response>(
+                              fn_dispatch, fn_free, inst, "add_group_members", add_req))
+                  .code == "not-online");
+
+        ::chat_ui::Send_message_as_typed_request send_req;
+        send_req.conversation_id = "c-x";
+        send_req.content = "hello";
+        CHECK(get_failure(dispatch_declared<::chat_ui::Send_message_as_typed_response>(
+                              fn_dispatch, fn_free, inst, "send_message_as_typed", send_req, true))
+                  .code == "not-online");
+
+        ::chat_ui::Select_conversation_request sel_req;
+        sel_req.conversation_id = "c-x";
+        with_ok(dispatch_declared<::chat_ui::Select_conversation_response>(fn_dispatch, fn_free, inst,
+                                                                           "select_conversation", sel_req),
+                [](const auto& ok) { CHECK(ok.selected); });
+
+        ::chat_ui::Save_my_account_name_request name_req;
+        name_req.name = "Raya";
+        with_ok(dispatch_declared<::chat_ui::Save_my_account_name_response>(fn_dispatch, fn_free, inst,
+                                                                            "save_my_account_name", name_req),
+                [](const auto& ok) { CHECK(!ok.saved); });
+
+        (void)dispatch_declared<::chat_ui::Refresh_members_response>(fn_dispatch, fn_free, inst, "refresh_members",
+                                                                     ::chat_ui::Refresh_members_request{});
+        (void)dispatch_declared<::chat_ui::Refresh_session_logs_response>(
+            fn_dispatch, fn_free, inst, "refresh_session_logs", ::chat_ui::Refresh_session_logs_request{});
+        with_ok(dispatch_declared<::chat_ui::Refresh_debug_data_response>(fn_dispatch, fn_free, inst,
+                                                                          "refresh_debug_data",
+                                                                          ::chat_ui::Refresh_debug_data_request{}),
+                [](const auto& ok) { CHECK(!ok.loaded); });
+
+        ::chat_ui::Set_debug_data_shown_request dbg_req;
+        dbg_req.shown = true;
+        CHECK(dispatch_declared<::chat_ui::Set_debug_data_shown_response>(fn_dispatch, fn_free, inst,
+                                                                          "set_debug_data_shown", dbg_req)
+                  .shown);
+
+        ::chat_ui::Set_conversation_nickname_as_typed_request nick_req;
+        nick_req.conversation_id = "c-x";
+        nick_req.nickname = "Nick";
+        CHECK(get_failure(dispatch_declared<::chat_ui::Set_conversation_nickname_as_typed_response>(
+                              fn_dispatch, fn_free, inst, "set_conversation_nickname_as_typed", nick_req, true))
+                  .code == "not-ready");
+
+        ::chat_ui::Delete_conversation_request del_req;
+        del_req.conversation_id = "c-x";
+        CHECK(get_failure(dispatch_declared<::chat_ui::Delete_conversation_response>(
+                              fn_dispatch, fn_free, inst, "delete_conversation", del_req))
+                  .code == "not-ready");
     }
 
-    // The reason the start waits reaches the error log, from the worker.
-    {
-        bool reported = false;
-        for (int waited = 0; waited < 5000 && !reported; waited += 10) {
-            {
-                std::lock_guard<std::mutex> lock(CabiHarness::mu);
-                for (const auto& [id, bytes] : CabiHarness::published_events) {
-                    if (id != "chat_ui.error_event") continue;
-                    auto ev = ::logos::sdk::decode<::chat_ui::Error_event>(bytes);
-                    CHECK(ev.has_value());
-                    if (ev->message.starts_with("Could not reach the chat module: ")) reported = true;
-                }
-            }
-            if (!reported) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        CHECK(reported);
-    }
-
-    // The marked texts to show, dispatched: a batch out of bounds fails, a seq not held is left out.
-    {
-        ::chat_ui::Get_message_texts_to_show_request req;
-        req.conversation_id = "c-x";
-        auto enc = ::logos::sdk::encode(req);
-        CHECK(enc.has_value());
-        std::uint8_t* out_ptr = nullptr;
-        std::size_t out_len = 0;
-        CHECK(fn_dispatch(inst, "get_message_texts_to_show", enc->data(), enc->size(), &out_ptr, &out_len).code ==
-              LOGOS_OK);
-        auto dec = ::logos::sdk::decode<::chat_ui::Get_message_texts_to_show_response>(std::span(out_ptr, out_len),
-                                                                                       true);
-        CHECK(dec.has_value());
-        CHECK(get_failure(*dec).code == "invalid-argument");
-        fn_free(inst, out_ptr);
-
-        req.seqs = {1u};
-        enc = ::logos::sdk::encode(req);
-        CHECK(enc.has_value());
-        CHECK(fn_dispatch(inst, "get_message_texts_to_show", enc->data(), enc->size(), &out_ptr, &out_len).code ==
-              LOGOS_OK);
-        dec = ::logos::sdk::decode<::chat_ui::Get_message_texts_to_show_response>(std::span(out_ptr, out_len), true);
-        CHECK(dec.has_value());
-        with_ok(*dec, [](const auto& ok) { CHECK(ok.texts.empty()); });
-        fn_free(inst, out_ptr);
+    // [§4 check 6] The retry stays backed off: four refusals take at least 250 + 500 + 1000 ms.
+    for (int waited = 0; waited < 10000 && CabiHarness::refused() < 4u; waited += 5) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     {
-        ::chat_ui::Get_conversation_texts_to_show_request req;
-        req.conversation_ids = {"c-x"};
-        auto enc = ::logos::sdk::encode(req);
-        CHECK(enc.has_value());
-        std::uint8_t* out_ptr = nullptr;
-        std::size_t out_len = 0;
-        CHECK(fn_dispatch(inst, "get_conversation_texts_to_show", enc->data(), enc->size(), &out_ptr, &out_len)
-                  .code == LOGOS_OK);
-        auto dec = ::logos::sdk::decode<::chat_ui::Get_conversation_texts_to_show_response>(
-            std::span(out_ptr, out_len), true);
-        CHECK(dec.has_value());
-        with_ok(*dec, [](const auto& ok) { CHECK(ok.conversations.empty()); });
-        fn_free(inst, out_ptr);
-    }
-
-    // 2. All three list model snapshots
-    {
-        std::uint8_t* out_ptr = nullptr;
-        std::size_t out_len = 0;
-        CHECK(fn_dispatch(inst, "conversations_snapshot", empty_map, sizeof(empty_map), &out_ptr, &out_len).code ==
-              LOGOS_OK);
-        auto dec = ::logos::sdk::decode<::chat_ui::Conversations_snapshot_response>(std::span(out_ptr, out_len));
-        CHECK(dec.has_value() && dec->total == 0u);
-        fn_free(inst, out_ptr);
-    }
-    {
-        std::uint8_t* out_ptr = nullptr;
-        std::size_t out_len = 0;
-        CHECK(fn_dispatch(inst, "messages_snapshot", empty_map, sizeof(empty_map), &out_ptr, &out_len).code ==
-              LOGOS_OK);
-        auto dec = ::logos::sdk::decode<::chat_ui::Messages_snapshot_response>(std::span(out_ptr, out_len));
-        CHECK(dec.has_value() && dec->total == 0u);
-        fn_free(inst, out_ptr);
-    }
-    {
-        std::uint8_t* out_ptr = nullptr;
-        std::size_t out_len = 0;
-        CHECK(fn_dispatch(inst, "members_snapshot", empty_map, sizeof(empty_map), &out_ptr, &out_len).code ==
-              LOGOS_OK);
-        auto dec = ::logos::sdk::decode<::chat_ui::Members_snapshot_response>(std::span(out_ptr, out_len));
-        CHECK(dec.has_value() && dec->total == 0u);
-        fn_free(inst, out_ptr);
-    }
-
-    // 3. set_debug_data_shown publishes view_state_changed_event
-    {
-        ::chat_ui::Set_debug_data_shown_request req;
-        req.shown = true;
-        auto enc = ::logos::sdk::encode(req);
-        CHECK(enc.has_value());
-        std::uint8_t* out_ptr = nullptr;
-        std::size_t out_len = 0;
-        CHECK(fn_dispatch(inst, "set_debug_data_shown", enc->data(), enc->size(), &out_ptr, &out_len).code ==
-              LOGOS_OK);
-        auto dec = ::logos::sdk::decode<::chat_ui::Set_debug_data_shown_response>(std::span(out_ptr, out_len));
-        CHECK(dec.has_value() && dec->shown);
-        fn_free(inst, out_ptr);
-        bool published = false;
         std::lock_guard<std::mutex> lock(CabiHarness::mu);
-        for (const auto& [id, bytes] : CabiHarness::published_events) {
-            if (id != "chat_ui.view_state_changed_event") continue;
-            auto ev = ::logos::sdk::decode<::chat_ui::View_state_changed_event>(bytes);
-            CHECK(ev.has_value());
-            if (ev->debug_data_shown == std::optional<bool>(true)) published = true;
-        }
-        CHECK(published);
+        CHECK(CabiHarness::refusals.size() >= 4u);
+        const auto& t = CabiHarness::refusals;
+        CHECK(t[1] - t[0] >= std::chrono::milliseconds(200));
+        CHECK(t[2] - t[1] >= std::chrono::milliseconds(400));
+        CHECK(t[3] - t[2] >= std::chrono::milliseconds(800));
     }
 
-    // `_destroy` does not wait out the start's back-off.
+    // The reason the start waits reaches the error log once, from the worker; the view state says
+    // the set_debug_data_shown change.
+    {
+        std::lock_guard<std::mutex> lock(CabiHarness::mu);
+        int reported = 0;
+        bool shown_published = false;
+        for (const auto& [id, bytes] : CabiHarness::published_events) {
+            if (id == "chat_ui.error_event") {
+                auto ev = ::logos::sdk::decode<::chat_ui::Error_event>(bytes);
+                CHECK(ev.has_value());
+                if (ev->message.starts_with("Could not reach the chat module: ")) ++reported;
+            } else if (id == "chat_ui.view_state_changed_event") {
+                auto ev = ::logos::sdk::decode<::chat_ui::View_state_changed_event>(bytes);
+                CHECK(ev.has_value());
+                if (ev->debug_data_shown == std::optional<bool>(true)) shown_published = true;
+            }
+        }
+        CHECK(reported == 1);
+        CHECK(shown_published);
+    }
+
+    // [§4 check 4] `_destroy` while the worker waits about 2 s to ask again: the wait is woken, not
+    // slept out. [IMPL] 1 s, under the 2 s bound and under the wait it must not sleep out.
     const auto t1 = std::chrono::steady_clock::now();
     fn_destroy(inst);
-    CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::seconds(2));
+    CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::seconds(1));
+
+    // [§4 check 5] Nothing inside the Runtime, and no later request (within the time watched).
+    CHECK(CabiHarness::inside.load() == 0);
+    CabiHarness::destroyed = true;
+    const std::size_t refused_at_destroy = CabiHarness::refused();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(CabiHarness::after_destroy.load() == 0);
+    CHECK(CabiHarness::refused() == refused_at_destroy);
+    {
+        std::lock_guard<std::mutex> lock(CabiHarness::mu);
+        for (const auto& u : CabiHarness::unexpected) std::cerr << "Runtime Control reached: " << u << "\n";
+        CHECK(CabiHarness::unexpected.empty());
+    }
     dlclose(handle);
+}
+
+void test_c_abi_dlopen_contract(const char* lib_path) {
+    std::cout << "[5/5] Testing the C ABI on " << lib_path
+              << " while chat_module's route is refused NOT_READY, then NOT_AUTHORISED...\n";
+    run_cabi_with_refusal(lib_path, LOGOS_ERR_NOT_READY);
+    run_cabi_with_refusal(lib_path, LOGOS_ERR_NOT_AUTHORISED);
 }
 
 }  // namespace
