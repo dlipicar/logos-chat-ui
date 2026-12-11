@@ -251,17 +251,18 @@
           qtDeclarative = pkgs.qt6.qtdeclarative;
 
           # [G1035; §7 T1] logos-qml-check over the app's QML and JS: no `logos` identifier, no old
-          # name, nothing the view host refuses; the test QML and the scenes with --tests. The control:
-          # a planted `logos.module(…)` in a copy is reported, and nothing else is.
+          # name, nothing the view host refuses; the test QML, the scenes and the components' tests
+          # with --tests. The control: a planted `logos.module(…)` in a copy is reported, and nothing
+          # else is.
           qmlCheck = pkgs.runCommand "chat-ui-qml-check" { nativeBuildInputs = [ viewRuntime ]; } ''
             set -euo pipefail
             mkdir -p $out
             logos-qml-check ${./src/qml}
             echo "src/qml: no findings" | tee "$out/report.txt"
-            for d in ${./tests/view} ${./tests/scenes}; do
+            for d in ${./tests/view} ${./tests/scenes} ${./tests/qml}; do
               logos-qml-check --tests "$d"
             done
-            echo "tests/view, tests/scenes (--tests): no findings" | tee -a "$out/report.txt"
+            echo "tests/view, tests/scenes, tests/qml (--tests): no findings" | tee -a "$out/report.txt"
             cp -R ${./src/qml} control
             chmod -R u+w control
             printf '%s\n' 'import QtQuick' 'QtObject {' '    readonly property var backend: logos.module("chat_ui_backend")' '}' > control/Planted.qml
@@ -393,6 +394,9 @@
             test "$(grep -cE '^PASS +: qmltestrunner::[^:]+::test_scene\(\)' "$out/report.txt")" -eq "$scenes"
           '';
 
+          # The components, each on its own with mock rows.
+          qmlComponents = qmlTestRun "qml-components" "qml" "";
+
           lgxVerifyCheck = pkgs.runCommand "chat-ui-lgx-verify-check" { } ''
             set -euo pipefail
             mkdir -p $out
@@ -433,6 +437,7 @@
             qml-lint = qmlLint;
             qml-tests = qmlTests;
             qml-scenes = qmlScenes;
+            qml-components = qmlComponents;
             default = pkgs.runCommand "logos-chat-ui-all-checks" { } ''
               mkdir -p $out
               cat "${lgxVerifyCheck}/report.txt" > "$out/report.txt"
@@ -443,6 +448,7 @@
               cat "${qmlLint}/report.txt" >> "$out/report.txt"
               cat "${qmlTests}/report.txt" >> "$out/report.txt"
               cat "${qmlScenes}/report.txt" >> "$out/report.txt"
+              cat "${qmlComponents}/report.txt" >> "$out/report.txt"
             '';
           };
         };

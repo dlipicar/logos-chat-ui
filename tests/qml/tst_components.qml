@@ -2,17 +2,21 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtTest
+import Logos.Testing 1.0
+import Logos.View 1.0
 
 import Logos.Theme
-import ChatUi
+import "../../src/qml"
+import "../view/chat_fixture.js" as Fixture
 
-// Standalone-instantiability + behaviour tests for the ChatUi components. Run
-// headless with qmltestrunner, giving it src/qml on the import path (so `import
-// ChatUi` resolves) and the design system's lib dir (so Logos.* resolves):
-//   qmltestrunner -input tests/qml -import src/qml -import <app>/lib -platform offscreen
-// Every component must instantiate with mock data and no host `logos` context —
-// that is the house-rule-2 proof; a broken import or a misused Logos API surfaces
-// here as a null object.
+// Standalone-instantiability and behaviour tests for the chat view's components, under
+// Logos.Testing [G1035; QML surface design §6 step 2]. The components run on the design system's
+// QML source [Fable's design-system input decision D3]. The rows are mock ListModels in
+// chat_ui_backend's row shapes: they carry no text a person wrote. A message's text comes from a
+// TextsCache over the mock rows, answered here; the conversation list's titles come from a ChatStore
+// over a FakeBackend, whose texts the tests leave unanswered, so a row's title is its peer's name.
+// Every component must instantiate with mock data and no host context; a broken import or a misused
+// design-system API surfaces here as a null object.
 Item {
     id: testRoot
     width: 400
@@ -23,29 +27,25 @@ Item {
         id: conversationsMock
         ListElement {
             conversationId: "c1"
-            displayName: "Alice"
             isGroup: false
             avatarInitials: "c1"
             avatarRamp: 0
-            unreadCount: 0
+            unreadTotal: 0
             lastActivityDisplay: "12:34"
-            preview: "See you tomorrow"
-            description: ""
             historyOnly: false
             peerLabel: "0b2c3d4e"
+            peerName: "Alice"
         }
         ListElement {
             conversationId: "c2"
-            displayName: "Team"
             isGroup: true
             avatarInitials: "c2"
             avatarRamp: 3
-            unreadCount: 42
+            unreadTotal: 42
             lastActivityDisplay: "12:34"
-            preview: "Alice: shipping the new theme"
-            description: "Shipping the new theme"
             historyOnly: false
             peerLabel: ""
+            peerName: ""
         }
     }
     // This session's conversations, then two kept from a previous session.
@@ -53,52 +53,46 @@ Item {
         id: historyConversationsMock
         ListElement {
             conversationId: "c1"
-            displayName: "Raya"
             isGroup: false
             avatarInitials: "c1"
             avatarRamp: 1
-            unreadCount: 0
+            unreadTotal: 0
             lastActivityDisplay: "14:02"
-            preview: "Here's my new address"
-            description: ""
             historyOnly: false
             peerLabel: "0b2c3d4e"
+            peerName: "Raya"
         }
         ListElement {
             conversationId: "c2"
-            displayName: "Saro"
             isGroup: false
             avatarInitials: "c2"
             avatarRamp: 0
-            unreadCount: 0
+            unreadTotal: 0
             lastActivityDisplay: "Mon"
-            preview: "Sounds good, talk soon"
-            description: ""
             historyOnly: true
             peerLabel: "4be1c07a"
+            peerName: "Saro"
         }
         ListElement {
             conversationId: "c3"
-            displayName: "Release crew"
             isGroup: true
             avatarInitials: "c3"
             avatarRamp: 2
-            unreadCount: 0
+            unreadTotal: 0
             lastActivityDisplay: "12 Sep"
-            preview: "Pax: notes are up for review"
-            description: ""
             historyOnly: true
             peerLabel: ""
+            peerName: ""
         }
     }
     ListModel {
         id: messagesMock
         ListElement {
+            seq: "1"
             sender: "Alice"
             senderName: ""
             avatarInitials: "al"
             avatarRamp: 0
-            content: "Hi there"
             timeDisplay: "12:34"
             isMe: false
             sameSenderAsPrevious: false
@@ -130,11 +124,73 @@ Item {
         }
     }
 
+    // A message's text by seq, which the thread panes' TextsCache answers with; threadRow adds to it.
+    property var contents: ({
+            "1": "Hi there"
+        })
+    property int lastSeq: 1
+
+    function askTexts(scope: string, seqs: var): var {
+        const texts = seqs.map(seq => ({
+                    seq: seq,
+                    content: testRoot.contents[seq] ?? ""
+                }));
+        return {
+            then: ok => ok({
+                    texts: texts
+                })
+        };
+    }
+    function textEntries(answer: var): var {
+        return answer.texts.map(t => [t.seq, t.content]);
+    }
+
+    // What the thread panes' drafts send through, and how it answers: sent, failed, or never.
+    property string sendAnswer: "sent"
+    property var sent: []
+    function send(conversationId: string, text: string): var {
+        testRoot.sent.push({
+            conversationId: conversationId,
+            text: text
+        });
+        const answer = testRoot.sendAnswer;
+        return {
+            then: (ok, err) => {
+                if (answer === "sent")
+                    ok({
+                        sent: true
+                    });
+                else if (answer === "failed")
+                    err({
+                        code: "send-failed"
+                    });
+            }
+        };
+    }
+
+    FakeHost {
+        id: host
+    }
+    FakeBackend {
+        id: fake
+        contract: "../view/chat_ui_backend.lcnbd"
+        host: host
+        state: Fixture.viewState({})
+        Component.onCompleted: Fixture.scriptActions(fake)
+    }
+    ChatStore {
+        id: store
+    }
+    ChatTheme {
+        id: chatTheme
+    }
+
     // ── components under test ────────────────────────────────────────────
     Component {
         id: conversationsPaneC
         ConversationsPane {
             conversationModel: conversationsMock
+            store: store
             currentConversationId: "c1"
             running: true
         }
@@ -143,6 +199,15 @@ Item {
         id: messageThreadPaneC
         MessageThreadPane {
             messageModel: messagesMock
+            drafts: ComposerDrafts {
+                send: testRoot.send
+            }
+            messageTexts: TextsCache {
+                model: messagesMock
+                keyRole: "seq"
+                ask: testRoot.askTexts
+                entries: testRoot.textEntries
+            }
             currentIsGroup: false
             title: "Alice"
             conversationId: "c1"
@@ -155,6 +220,15 @@ Item {
         id: longThreadPaneC
         MessageThreadPane {
             messageModel: longThreadMock
+            drafts: ComposerDrafts {
+                send: testRoot.send
+            }
+            messageTexts: TextsCache {
+                model: longThreadMock
+                keyRole: "seq"
+                ask: testRoot.askTexts
+                entries: testRoot.textEntries
+            }
             currentIsGroup: false
             title: "Raya"
             conversationId: "c1"
@@ -175,6 +249,15 @@ Item {
         id: emptyThreadPaneC
         MessageThreadPane {
             messageModel: emptyMessagesMock
+            drafts: ComposerDrafts {
+                send: testRoot.send
+            }
+            messageTexts: TextsCache {
+                model: emptyMessagesMock
+                keyRole: "seq"
+                ask: testRoot.askTexts
+                entries: testRoot.textEntries
+            }
             currentIsGroup: false
             title: "Alice"
             conversationId: "c1"
@@ -211,7 +294,7 @@ Item {
     Component {
         id: chatIconButtonC
         ChatIconButton {
-            iconSource: Qt.resolvedUrl("../../src/qml/ChatUi/icons/copy.png")
+            iconSource: Qt.resolvedUrl("../../src/qml/copy.png")
         }
     }
     Component {
@@ -418,22 +501,24 @@ Item {
         id: conversationDelegateC
         ConversationDelegate {
             conversationId: "c1"
-            displayName: "Alice"
             isGroup: true
             avatarInitials: "c1"
             avatarRamp: 2
-            unreadCount: 3
+            unreadTotal: 3
             lastActivityDisplay: "12:34"
-            preview: "See you tomorrow"
-            description: "Ship it"
             historyOnly: false
+            peerName: ""
             peerLabel: ""
+            title: "Alice"
+            preview: "See you tomorrow"
+            previewKnown: true
             currentConversationId: "c1"
         }
     }
     Component {
         id: messageDelegateC
         MessageDelegate {
+            seq: "1"
             content: "<b>not bold</b>"
             isMe: false
             timeDisplay: "12:34"
@@ -540,7 +625,7 @@ Item {
 
     TestCase {
         name: "ChatUiComponents"
-        when: windowShown
+        when: Backend.ready && windowShown
 
         function instantiate(comp) {
             const obj = createTemporaryObject(comp, this);
@@ -587,12 +672,15 @@ Item {
 
         // A row of longThreadMock.
         function threadRow(content, isMe) {
+            testRoot.lastSeq += 1;
+            const seq = String(testRoot.lastSeq);
+            testRoot.contents[seq] = content;
             return {
+                seq: seq,
                 sender: "Raya",
                 senderName: "",
                 avatarInitials: "ra",
                 avatarRamp: 1,
-                content: content,
                 timeDisplay: "12:34",
                 isMe: isMe,
                 sameSenderAsPrevious: false,
@@ -761,7 +849,8 @@ Item {
         }
 
         // Selecting a row carries the row's own data, which is what lets a view
-        // render the selection before the backend has switched to it.
+        // render the selection before the backend has switched to it. No shown
+        // text rides along [G1035; Fable W2]: the view asks the store for it.
         function test_conversationsPaneSelectionCarriesTheRow() {
             const pane = createTemporaryObject(conversationsPaneC, testRoot);
             verify(pane, "the sidebar must instantiate");
@@ -779,9 +868,8 @@ Item {
             compare(conversationSelectedSpy.count, 1, "clicking a row selects it once");
             const conversation = conversationSelectedSpy.signalArguments[0][0];
             compare(conversation.conversationId, "c2", "the conversation id");
-            compare(conversation.displayName, "Team", "its display name");
             compare(conversation.isGroup, true, "whether it is a group");
-            compare(conversation.description, "Shipping the new theme", "its description");
+            verify(!("displayName" in conversation) && !("description" in conversation) && !("preview" in conversation), "no shown text");
             compare(conversation.avatarInitials, "c2", "and the avatar identity the header needs");
             compare(conversation.avatarRamp, 3, "with its colour");
             compare(conversation.historyOnly, false, "and whether it takes replies");
@@ -789,6 +877,7 @@ Item {
 
             list.itemAtIndex(0).clicked();
             compare(conversationSelectedSpy.signalArguments[1][0].peerLabel, "0b2c3d4e", "a direct conversation carries its peer");
+            compare(conversationSelectedSpy.signalArguments[1][0].peerName, "Alice", "and the name the peer published");
         }
 
         // The conversations kept from a previous session sit under one heading,
@@ -917,33 +1006,66 @@ Item {
             tryCompare(bar, "position", list.visibleArea.yPosition, 1000, "the bar sits where the thread is");
         }
 
-        // A refused message comes back to the composer, and a composer the user
-        // has already typed into is left alone.
-        function test_threadPaneRestoresFailedSend() {
+        // A send the backend refuses keeps the text in the composer, to be sent
+        // again; a sent one clears it [G1035]. Each conversation keeps its own
+        // draft across a switch.
+        function test_threadPaneKeepsAFailedSend() {
             const pane = createTemporaryObject(messageThreadPaneC, testRoot);
             verify(pane, "the thread pane must instantiate");
+            pane.width = 400;
+            pane.height = 300;
             const composer = findField(pane, "composer");
-            verify(composer, "the composer must be reachable");
+            const send = findField(pane, "sendButton");
+            verify(composer && send, "the composer and its button must be reachable");
+            testRoot.sent = [];
 
-            pane.restoreFailedSend("c1", "lost message");
-            compare(composer.text, "lost message", "the refused text comes back");
+            testRoot.sendAnswer = "failed";
+            composer.text = "lost message";
+            send.clicked();
+            compare(testRoot.sent.length, 1, "the text went to the backend");
+            compare(testRoot.sent[0].text, "lost message");
+            compare(composer.text, "lost message", "the refused text stays");
+            verify(!composer.sending);
 
-            composer.text = "already typing";
-            pane.restoreFailedSend("c1", "lost message");
-            compare(composer.text, "already typing", "a composer in use is left alone");
+            pane.conversationId = "c2";
+            compare(composer.text, "", "another conversation has its own draft");
+            pane.conversationId = "c1";
+            compare(composer.text, "lost message", "and the first one's comes back");
 
-            composer.text = "";
-            pane.restoreFailedSend("other", "not mine");
-            compare(composer.text, "", "a refusal from another conversation stays out");
+            testRoot.sendAnswer = "sent";
+            send.clicked();
+            compare(composer.text, "", "a sent message clears the composer");
+        }
+
+        // While a send waits for its answer the composer is read-only, and the
+        // text cannot be sent twice.
+        function test_threadPaneHoldsTheComposerWhileASendWaits() {
+            const pane = createTemporaryObject(messageThreadPaneC, testRoot);
+            verify(pane, "the thread pane must instantiate");
+            pane.width = 400;
+            pane.height = 300;
+            const composer = findField(pane, "composer");
+            const send = findField(pane, "sendButton");
+            testRoot.sent = [];
+            testRoot.sendAnswer = "never";
+            pane.drafts.answerTimeoutMs = 200;
+            composer.text = "anyone there?";
+            send.clicked();
+            verify(composer.sending, "read-only while it waits");
+            send.clicked();
+            compare(testRoot.sent.length, 1, "one send at a time");
+            tryVerify(() => !composer.sending, 2000, "given up after the bound");
+            compare(composer.text, "anyone there?", "with the text still there");
+            testRoot.sendAnswer = "sent";
         }
 
         // One identity, one colour: the ramp a model hands out has to land
         // inside the table the avatar draws from.
         function test_avatarRampsCoverEveryIndex() {
-            compare(ChatTheme.avatarRamps.length, 5, "the ramp table matches Identity::kAvatarRampCount");
+            compare(chatTheme.avatarRamps.length, 5, "the ramp table matches Identity::kAvatarRampCount");
             const avatar = createTemporaryObject(avatarC, testRoot);
             verify(avatar, "the avatar must instantiate");
-            for (let ramp = 0; ramp < ChatTheme.avatarRamps.length; ++ramp) {
+            for (let ramp = 0; ramp < chatTheme.avatarRamps.length; ++ramp) {
                 avatar.ramp = ramp;
                 verify(avatar.gradient, "ramp %1 must resolve to a gradient".arg(ramp));
             }
@@ -1442,13 +1564,13 @@ Item {
             const address = findField(row, "senderAddressText");
             verify(name && address, "the sender label must be reachable");
             verify(!name.visible, "a sender who set no name has none shown");
-            compare(address.color, ChatTheme.avatarRamps[2].stops[0].color, "the short address wears its ramp's first colour");
+            compare(address.color, chatTheme.avatarRamps[2].stops[0].color, "the short address wears its ramp's first colour");
             row.senderName = "Raya";
             verify(name.visible && address.visible, "a named sender shows the name and the short address");
-            compare(name.color, ChatTheme.avatarRamps[2].stops[0].color, "the name wears its ramp's first colour");
+            compare(name.color, chatTheme.avatarRamps[2].stops[0].color, "the name wears its ramp's first colour");
             compare(address.color, Theme.palette.textTertiary, "and the short address steps back");
             row.avatarRamp = 4;
-            compare(name.color, ChatTheme.avatarRamps[4].stops[0].color, "and follows a change of ramp");
+            compare(name.color, chatTheme.avatarRamps[4].stops[0].color, "and follows a change of ramp");
         }
 
         // However long the name an account picks, the address it cannot pick
@@ -1584,7 +1706,8 @@ Item {
             verify(!del.highlighted, "a non-current conversation should not be highlighted");
         }
 
-        // The composer trims, emits, and clears; a blank entry and a gated-off
+        // The composer trims and emits, and keeps its text: the thread pane clears
+        // it once the send is answered [G1035]. A blank entry and a gated-off
         // composer are both no-ops. The Enter/Shift+Enter handling is declarative
         // in the field's key handlers and not key-simulated here.
         function test_messageComposerSubmits() {
@@ -1602,7 +1725,7 @@ Item {
             send.clicked();
             compare(submitSpy.count, 1, "a non-blank message submits once");
             compare(submitSpy.signalArguments[0][0], "hello", "the submitted text is trimmed");
-            compare(composer.text, "", "the field clears after submit");
+            compare(composer.text, "  hello  ", "the text stays until the send is answered");
 
             composer.submitEnabled = false;
             composer.text = "blocked";
