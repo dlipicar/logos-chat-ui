@@ -529,6 +529,13 @@ std::string ChatUiEngine::conversation_face(const ConversationRecord& item) {
     return item.peer.empty() ? item.conversation_id : item.peer;
 }
 
+// Published with the account, so not marked, as a message row's sender_name is not. The view shows
+// it when the conversation has no nickname [G1035].
+std::string ChatUiEngine::peer_name_locked(const ConversationRecord& item) const {
+    if (item.is_group || item.peer.empty()) return {};
+    return clamp_utf8_bytes(names_.name(item.peer), 256u);
+}
+
 // [Fable A2] A count the backend keeps, one for all conversations, so a value is never given twice
 // and a view's texts for a conversation re-made under the same id are read again [IMPL].
 void ChatUiEngine::raise_texts_revision_locked(ConversationRecord& item) {
@@ -549,6 +556,7 @@ void ChatUiEngine::raise_texts_revision_locked(ConversationRecord& item) {
     row.avatar_ramp = identity::avatar_ramp(identity::short_label(face));
     row.history_only = item.history_only;
     row.peer_label = item.peer.empty() ? std::string{} : clamp_utf8_bytes(identity::short_label(item.peer), 64u);
+    row.peer_name = peer_name_locked(item);
     row.texts_revision = item.texts_revision;
     return row;
 }
@@ -584,6 +592,7 @@ bool ChatUiEngine::sync_current_conversation_meta_locked(::chat_ui::View_state_c
     std::string protocol;
     std::string peer_addr;
     std::string peer_label;
+    std::string peer_name;
     std::string avatar_initials;
     std::uint32_t avatar_ramp = 0u;
 
@@ -595,6 +604,7 @@ bool ChatUiEngine::sync_current_conversation_meta_locked(::chat_ui::View_state_c
         protocol = clamp_utf8_bytes(item.protocol, 64u);
         peer_addr = clamp_utf8_bytes(item.peer, 256u);
         peer_label = item.peer.empty() ? std::string{} : clamp_utf8_bytes(identity::short_label(item.peer), 64u);
+        peer_name = peer_name_locked(item);
         avatar_initials = clamp_utf8_bytes(identity::initials(face), 16u);
         avatar_ramp = identity::avatar_ramp(identity::short_label(face));
     }
@@ -623,6 +633,11 @@ bool ChatUiEngine::sync_current_conversation_meta_locked(::chat_ui::View_state_c
     if (state_.current_peer_label != peer_label) {
         state_.current_peer_label = peer_label;
         ev.current_peer_label = peer_label;
+        changed = true;
+    }
+    if (state_.current_peer_name != peer_name) {
+        state_.current_peer_name = peer_name;
+        ev.current_peer_name = peer_name;
         changed = true;
     }
     if (state_.current_avatar_initials != avatar_initials) {
@@ -709,7 +724,8 @@ bool ChatUiEngine::member_committed_locked(const std::string& address) const {
 // ── Name book propagation ────────────────────────────────────────────────────
 
 // A display name is published with the account, so it is no marked text: it reaches the message
-// and member rows. A conversation row carries none [G1035].
+// and member rows, a direct conversation's row as peer_name, and the thread header. It does not
+// raise texts_revision [G1035].
 void ChatUiEngine::record_display_name(const std::string& address, const std::string& display_name) {
     ::chat_ui::View_state_changed_event state_ev;
     bool state_dirty = false;
@@ -730,6 +746,13 @@ void ChatUiEngine::record_display_name(const std::string& address, const std::st
                 members_.update(i, build_member_row_locked(member_items_[i]), {"account_name"});
             }
         }
+
+        for (std::size_t i = 0; i < conv_items_.size(); ++i) {
+            if (!conv_items_[i].is_group && conv_items_[i].peer == address) {
+                conversations_.update(i, build_conversation_row_locked(conv_items_[i], now), {"peer_name"});
+            }
+        }
+        if (sync_current_conversation_meta_locked(state_ev)) state_dirty = true;
 
         if (!state_.my_address.empty() && state_.my_address == address) {
             const std::string my_name = clamp_utf8_bytes(names_.name(address), 256u);

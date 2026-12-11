@@ -167,6 +167,8 @@ private:
     // Conversation model helpers (caller holds mu_)
     static const std::string& conversation_display_name(const ConversationRecord& item);
     static std::string conversation_face(const ConversationRecord& item);
+    // A direct conversation's peer's published display name; empty for a group [G1035].
+    std::string peer_name_locked(const ConversationRecord& item) const;
     void raise_texts_revision_locked(ConversationRecord& item);
     ::chat_ui::Conversation_row build_conversation_row_locked(const ConversationRecord& item,
                                                               std::int64_t now) const;

@@ -776,8 +776,12 @@ void test_engine_start_lists_and_texts() {
         CHECK(csnap.rows[0].is_group);
         CHECK(csnap.rows[1].conversation_id == "c-dm");
         CHECK(csnap.rows[1].peer_label == "0xBOB123");
+        // A published name is not marked: a direct conversation's row carries it [G1035].
+        CHECK(csnap.rows[1].peer_name == "Bob");
+        CHECK(csnap.rows[0].peer_name.empty());  // a group
         CHECK(csnap.rows[2].conversation_id == "c-hist");
         CHECK(csnap.rows[2].history_only);
+        CHECK(csnap.rows[2].peer_name.empty());  // no name published
         CHECK(csnap.rows[0].texts_revision != 0u);
         CHECK(csnap.rows[0].texts_revision != csnap.rows[1].texts_revision);
         CHECK(csnap.rows[1].texts_revision != csnap.rows[2].texts_revision);
@@ -821,6 +825,7 @@ void test_engine_start_lists_and_texts() {
         CHECK(vs.current_conversation_id == "c-grp");
         CHECK(vs.loaded_conversation_id == "c-grp");
         CHECK(vs.current_is_group);
+        CHECK(vs.current_peer_name.empty());
         CHECK(vs.current_protocol == "GroupV3");
         CHECK(vs.num_members == 2u);
         CHECK(vs.num_pending_members == 1u);
@@ -944,6 +949,20 @@ void test_engine_start_lists_and_texts() {
         const std::uint64_t rev1 = texts_revision(engine, "c-dm");
         with_ok(engine.set_conversation_nickname_as_typed(req), [](const auto& ok) { CHECK(ok.updated); });
         CHECK(texts_revision(engine, "c-dm") == rev1);
+        CHECK(conversation_row(engine, "c-dm")->peer_name == "Bob");  // shown only without a nickname
+    }
+
+    // A published name changing moves peer_name, and not texts_revision.
+    {
+        const std::uint64_t rev0 = texts_revision(engine, "c-dm");
+        {
+            std::lock_guard<std::mutex> lock(mock->mu);
+            mock->display_names[bob] = "Robert";
+        }
+        engine.on_display_name_changed({bob, "Robert"});
+        CHECK(conversation_row(engine, "c-dm")->peer_name == "Robert");
+        CHECK(texts_revision(engine, "c-dm") == rev0);
+        CHECK(conversation_row(engine, "c-grp")->peer_name.empty());
     }
 
     // A group renamed in chat_module: the reload moves texts_revision; the other rows keep theirs.
@@ -1052,6 +1071,10 @@ void test_engine_start_lists_and_texts() {
         CHECK(!message_text(engine, "c-grp", 100u).has_value());
         CHECK(!message_text(engine, "c-grp", 4u).has_value());
         CHECK(message_text(engine, "c-dm", 50u) == "DM hello " + P);
+        const auto vs = engine.get_view_state();
+        CHECK(vs.current_peer_label == "0xBOB123");
+        CHECK(vs.current_peer_name == "Robert");  // the thread header's fallback after a nickname
+        CHECK(!vs.current_is_group);
         const auto msnap = engine.messages_snapshot({});
         CHECK(msnap.total == 3u);  // 50 and the two pings
         for (const auto& row : msnap.rows) CHECK(row.seq != 100u && row.seq != 4u);
