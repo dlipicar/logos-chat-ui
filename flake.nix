@@ -2,15 +2,16 @@
   description = "logos-chat-ui v2 — Sandboxed Qt-free C++20 chat_ui_backend + authentic upstream QML UI (.lgx v1) for Logos Basecamp";
 
   inputs = {
-    logos-sdk-common.url = "github:logos-co/logos-sdk-common/e701e580de3b497ed4d1d22a11bc7292c000124c";
+    logos-sdk-common.url = "github:logos-co/logos-sdk-common/515dd92de549d66792483e4f335bb1c69dcc402e";
     logos-sdk-cpp = {
       url = "github:logos-co/logos-sdk-cpp/14e8f894f2b8e354d9ee4f2c10f64fb31593ee34";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
     };
-    logos-core-nim = {
-      url = "github:logos-co/logos-core-nim/867595afd1fc61e4f1512b71ce824f698867aca4";
-      inputs.logos-sdk-common.follows = "logos-sdk-common";
-    };
+    # [G1035; IMPL] Core builds with its own locked logos-sdk-common (e701e580): its flake checks the
+    # input against its nimble.lock, and core has not relocked to 515dd92 yet. The module builder,
+    # the C++ SDK and lcn-conform follow this flake's logos-sdk-common. When core relocks to 515dd92
+    # or later, the follows comes back here.
+    logos-core-nim.url = "github:logos-co/logos-core-nim/867595afd1fc61e4f1512b71ce824f698867aca4";
     logos-view-module = {
       url = "github:logos-co/logos-view-module/logos-core-nim";
       flake = false;
