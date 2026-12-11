@@ -1,29 +1,20 @@
 import QtQuick
 
-import Logos.ChatBackend
-import ChatUiScenes
-
-import "../../src/qml"
+import "scene_data.js" as Data
 
 // Online, before any conversation.
-Item {
-    id: stage
-    width: 1024
-    height: 768
-
-    readonly property MockLogos logos: MockLogos {
-        backend.chatStatus: ChatBackend.Online
-        backend.myAddress: "0fa3867b89b7e34d40123456789abcdef0123456789abcd77013cb70f90dc3cb"
-        backend.myLabel: "0fa3867b"
-        backend.myInitials: "0f"
-    }
-
-    ChatView {
-        anchors.fill: parent
-    }
-
-    Shot {
-        name: "view-online-empty"
-        target: stage
+Scene {
+    id: scene
+    name: "view-online-empty"
+    viewState: Data.account(Data.newcomer)
+    check: () => {
+        compare(scene.named("statusLabel").text, "Online");
+        verify(scene.named("newMenuButton").enabled);
+        compare(scene.named("conversationList").count, 0);
+        verify(scene.named("addNameLink").visible, "an unnamed account is offered a name");
+        const empty = scene.named("threadEmptyState");
+        verify(empty.visible);
+        compare(empty.text, "No conversations yet. Use New chat in the sidebar to start one.");
+        verify(!scene.named("composer").submitEnabled);
     }
 }

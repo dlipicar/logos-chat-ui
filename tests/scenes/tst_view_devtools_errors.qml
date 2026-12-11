@@ -1,24 +1,15 @@
 import QtQuick
 
-import Logos.ChatBackend
-import ChatUiScenes
+import "scene_data.js" as Data
 
-import "../../src/qml"
-
-// The developer tools opened from the account card's icon while failures are
-// unseen, which lands them on Errors.
-Item {
-    id: stage
-    width: 1024
-    height: 768
-
-    readonly property MockLogos logos: MockLogos {
-        backend.chatStatus: ChatBackend.Online
-        backend.myAddress: "4be1c07a9d22f0e8b5a6c3d7e9f0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2"
-        backend.myLabel: "4be1c07a"
-        backend.myInitials: "4b"
-        backend.logDir: "/home/saro/.local/share/logos/chat_module"
-        backend.errors: [
+// The developer tools opened from the account card's icon while failures are unseen, which lands
+// them on Errors and marks the failures seen.
+Scene {
+    id: scene
+    name: "view-devtools-errors"
+    viewState: Data.account(Data.me, {
+        logDir: "/home/saro/.local/share/logos/chat_module",
+        errors: [
             {
                 when: "14:32:07",
                 message: "Could not send to Design Team: delivery is not connected",
@@ -30,18 +21,25 @@ Item {
                 count: 1
             }
         ]
+    })
+    setup: () => {
+        scene.view.lastError = "Could not send to Design Team: delivery is not connected";
+        scene.view.unseenErrorCount = 4;
+        verify(scene.named("unseenErrorBadge").visible, "the icon carries the unseen failures");
+        mouseClick(scene.named("devtoolsButton"));
     }
-
-    ChatView {
-        id: view
-        anchors.fill: parent
-        lastError: "Could not send to Design Team: delivery is not connected"
-        unseenErrorCount: 4
-    }
-
-    Shot {
-        name: "view-devtools-errors"
-        target: stage
-        setup: () => view.toggleDevtools()
+    check: () => {
+        verify(scene.view.devtoolsOpen);
+        compare(scene.named("devtoolsTabBar").currentIndex, 0, "on Errors");
+        compare(scene.view.unseenErrorCount, 0, "the failures are seen");
+        verify(!scene.named("unseenErrorBadge").visible);
+        const list = scene.named("errorList");
+        compare(list.count, 2);
+        tryVerify(() => scene.rowsOf(list).length === 2);
+        const shown = [];
+        for (const row of scene.rowsOf(list))
+            shown.push(findChild(row, "errorMessage").text);
+        // A failure reported more than once carries its count.
+        compare(shown, ["Could not send to Design Team: delivery is not connected \u00d73", "Could not add a member: address is not an account key"]);
     }
 }

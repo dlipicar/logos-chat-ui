@@ -1,36 +1,28 @@
 import QtQuick
 
-import Logos.ChatBackend
-import ChatUiScenes
+import "scene_data.js" as Data
 
-import "../../src/qml"
-
-// The first start: an unnamed account typing its name in the account card.
-Item {
-    id: stage
-    width: 1024
-    height: 768
-
-    readonly property MockLogos logos: MockLogos {
-        backend.chatStatus: ChatBackend.Online
-        backend.myAddress: "0fa3867b89b7e34d40123456789abcdef0123456789abcd77013cb70f90dc3cb"
-        backend.myLabel: "0fa3867b"
-        backend.myInitials: "0f"
+// The first start: an unnamed account typing its name in the account card. Nothing is saved before
+// Save.
+Scene {
+    id: scene
+    name: "view-naming"
+    viewState: Data.account(Data.newcomer)
+    setup: () => {
+        const link = scene.named("addNameLink");
+        verify(link.visible);
+        mouseClick(link);
+        scene.named("nameField").text = "Saro";
+        mouseMove(scene, -1, -1);
     }
-
-    ChatView {
-        id: view
-        anchors.fill: parent
-    }
-
-    Shot {
-        id: shot
-        name: "view-naming"
-        target: stage
-        setup: () => {
-            shot.mouseClick(shot.findChild(view, "addNameLink"));
-            shot.findChild(view, "nameField").text = "Saro";
-            shot.mouseMove(stage, -1, -1);
-        }
+    check: () => {
+        const field = scene.named("nameField");
+        verify(field.visible, "the name field is open");
+        compare(field.text, "Saro");
+        verify(!scene.named("addNameLink").visible);
+        verify(scene.named("saveNameButton").enabled, "a new name can be saved");
+        verify(scene.named("cancelNameButton").enabled);
+        compare(scene.named("nameHint").text, "Anyone with your address can see this name.");
+        compare(scene.backend.callCount("saveMyAccountName"), 0, "nothing saved yet");
     }
 }
