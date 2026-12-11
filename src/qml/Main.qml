@@ -99,14 +99,6 @@ Rectangle {
         anchors.margins: Theme.spacing.medium
         spacing: Theme.spacing.medium
 
-        // Closing the notice replaces this binding, so the close lasts for this
-        // run and is not remembered: a later run on a node Chat did not start
-        // says so again.
-        DeliveryNotice {
-            Layout.fillWidth: true
-            shown: store.deliveryAdopted
-        }
-
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -148,12 +140,9 @@ Rectangle {
                     accountNameProblem: store.myAccountNameProblem
                     online: store.online
                     statusLabel: store.statusLabel
-                    deliveryAdopted: store.deliveryAdopted
-                    deliveryPreset: store.deliveryPreset
                     devtoolsOpen: root.devtoolsOpen
                     unseenErrors: root.unseenErrorCount
                     newestError: root.lastError
-                    onUnknownNetworkRequested: unknownNetworkDialog.open()
                     onDevtoolsRequested: root.toggleDevtools()
                     onAccountNameSubmitted: name => store.saveMyAccountName(name)
                 }
@@ -295,10 +284,6 @@ Rectangle {
         if (!root.devtoolsOpen && root.unseenErrorCount > 0)
             devToolsPanel.currentTab = 0;
         root.devtoolsOpen = !root.devtoolsOpen;
-    }
-
-    UnknownNetworkDialog {
-        id: unknownNetworkDialog
     }
 
     NewConversationDialog {

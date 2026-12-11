@@ -29,14 +29,7 @@ Rectangle {
     required property bool online
     // Short connectivity label ("Online", "Initialising...").
     required property string statusLabel
-    // The delivery node: whether it was already running when Chat opened, and
-    // the network Chat asks for when it starts the node itself. Shown after the
-    // status once online.
-    required property bool deliveryAdopted
-    required property string deliveryPreset
 
-    // The unknown-network link after the status was activated.
-    signal unknownNetworkRequested
     // A name to publish, trimmed.
     signal accountNameSubmitted(string name)
 
@@ -184,76 +177,31 @@ Rectangle {
                     spacing: Theme.spacing.tiny
                     Layout.fillWidth: true
 
+                    // The network is the deployment's, set in delivery_module's own
+                    // configuration, so the card names none. Hovering the status
+                    // once online says what is true of any node [G542; Fable
+                    // addendum N1, N2].
                     LogosText {
+                        objectName: "statusLabel"
                         text: root.statusLabel
                         textFormat: Text.PlainText
                         color: root.online ? Theme.palette.success : Theme.palette.textTertiary
                         font.pixelSize: Theme.typography.secondaryText
                         font.weight: Theme.typography.weightMedium
                         elide: Text.ElideRight
-                        Layout.fillWidth: !root.online
-                    }
-
-                    LogosText {
-                        visible: root.online
-                        text: "·"
-                        color: Theme.palette.textTertiary
-                        font.pixelSize: Theme.typography.secondaryText
-                    }
-
-                    LogosText {
-                        objectName: "deliveryNetworkName"
-                        visible: root.online && !root.deliveryAdopted
-                        text: root.deliveryPreset
-                        textFormat: Text.PlainText
-                        color: Theme.palette.textTertiary
-                        font.pixelSize: Theme.typography.secondaryText
-                        elide: Text.ElideRight
+                        // As wide as its text, so the hover is the status's own.
                         Layout.fillWidth: true
                         Layout.maximumWidth: implicitWidth
 
                         HoverHandler {
-                            id: networkNameHover
+                            id: statusHover
                         }
 
                         LogosToolTip {
-                            objectName: "deliveryNetworkHint"
-                            text: qsTr("Chat started delivery with its defaults (%1). Peers reach you when their delivery is on the same network.").arg(root.deliveryPreset)
+                            objectName: "deliveryNodeHint"
+                            text: qsTr("Chat uses this deployment's delivery node. Peers reach you when their delivery is on the same network.")
                             placement: LogosToolTip.Top
-                            visible: networkNameHover.hovered
-                        }
-                    }
-
-                    LogosIcon {
-                        visible: networkLink.visible
-                        source: LogosIcons.warning
-                        color: Theme.palette.warning
-                        // The asset is a dark silhouette, which tints near-black.
-                        brightness: 1.0
-                        Layout.preferredWidth: 12
-                        Layout.preferredHeight: 12
-                    }
-
-                    // A node Chat did not start is marked, since its network is
-                    // unknown and may not be the one Chat's peers are on.
-                    LogosLink {
-                        id: networkLink
-                        objectName: "deliveryNetworkLink"
-                        visible: root.online && root.deliveryAdopted
-                        text: qsTr("network unknown")
-                        linkColor: Theme.palette.warning
-                        hoverColor: Theme.palette.warningHover
-                        elide: Text.ElideRight
-                        labelItem.font.pixelSize: Theme.typography.secondaryText
-                        // As wide as its text, so blank card space takes no clicks.
-                        Layout.fillWidth: true
-                        Layout.maximumWidth: implicitWidth
-                        onActivated: root.unknownNetworkRequested()
-
-                        LogosToolTip {
-                            text: qsTr("What this means")
-                            placement: LogosToolTip.Top
-                            visible: networkLink.hovered
+                            visible: root.online && statusHover.hovered
                         }
                     }
                 }
