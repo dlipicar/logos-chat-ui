@@ -5,9 +5,38 @@ _module = "chat_ui_backend"
 ; (`logos-chat-ui` on `logos-core-nim` / `logos-sdk-cpp`).
 ;
 ; Runs inside `logos-module-host` with `placement: "direct"` (or sandboxed with
-; `permissions: []`). Communicates exclusively with `chat_module` v1 over
+; `permissions: []`). Communicates exclusively with `chat_module` over
 ; authorized Logos Core Runtime routes.
 ;
+; The marked methods follow the QML surface's declared form [G1035; Fable A1,
+; U1]: a method named `*_to_show` has a marked response that the app's own
+; screens show, and one named `*_as_typed` a marked request that they type.
+;
+; Lifecycle [G1035]: there are no lifecycle methods. The backend starts in its
+; own _init: it reads chat_module's status, then its address and conversations,
+; and follows chat_module's delivery state events. It waits on nothing in _init:
+; until chat_module answers, chat_status is initialising and the backend asks
+; again. The delivery network is delivery_module's own configuration; the
+; backend neither picks nor reports it [G542; Fable addendum N1, N2].
+;
+; Text a person wrote (a message's content, a group's name or description, a
+; conversation's nickname, a preview cut from a message) is in marked payloads
+; only [SPEC INTERFACE §1.2.1, §1.4.1; G986; G1035], never in a row, the view
+; state or an event. A message row names its message by chat_module's seq and a
+; conversation row raises texts_revision when one of its texts changes; the view
+; reads the texts with get_message_texts_to_show and get_conversation_texts_to_show.
+;
+; The use of the marked text this contract defines [SPEC INTERFACE §1.4.1,
+; subsequent use; G1035; Fable C2, §3]:
+; The marked responses are for showing to the person. A caller keeps them in
+; memory only, for as long as it has them to show. It passes them on only in a
+; marked payload of a contract that says the same. It writes them to no file,
+; log or unmarked payload.
+; The marked requests carry text the person typed in the app's screens. The
+; backend passes it on only in chat_module's marked requests, and keeps it only
+; as its lists hold it.
+_sensitive = ["chat_ui.create_group_conversation_as_typed_request", "chat_ui.get_conversation_texts_to_show_response", "chat_ui.get_message_texts_to_show_response", "chat_ui.send_message_as_typed_request", "chat_ui.set_conversation_nickname_as_typed_request"]
+
 ; Conformance:
 ;   - [BC-C3] / IFC §1.5: All `*_event` declarations have map-valued bodies,
 ;     <= 128 ASCII bytes, and zero `_sensitive` fields.
@@ -46,8 +75,6 @@ chat_ui.get_view_state_request = {}
 
 chat_ui.get_view_state_response = {
   chat_status: uint32,
-  delivery_adopted: bool,
-  delivery_preset: tstr .size (0..128),
   my_address: tstr .size (0..256),
   my_label: tstr .size (0..64),
   my_initials: tstr .size (0..16),
@@ -57,8 +84,6 @@ chat_ui.get_view_state_response = {
   current_conversation_id: tstr .size (0..256),
   loaded_conversation_id: tstr .size (0..256),
   current_is_group: bool,
-  current_display_name: tstr .size (0..512),
-  current_description: tstr .size (0..1024),
   current_avatar_initials: tstr .size (0..16),
   current_avatar_ramp: uint32,
   num_members: uint32,
@@ -76,8 +101,6 @@ chat_ui.get_view_state_response = {
 
 chat_ui.view_state_changed_event = {
   ? chat_status: uint32,
-  ? delivery_adopted: bool,
-  ? delivery_preset: tstr .size (0..128),
   ? my_address: tstr .size (0..256),
   ? my_label: tstr .size (0..64),
   ? my_initials: tstr .size (0..16),
@@ -87,8 +110,6 @@ chat_ui.view_state_changed_event = {
   ? current_conversation_id: tstr .size (0..256),
   ? loaded_conversation_id: tstr .size (0..256),
   ? current_is_group: bool,
-  ? current_display_name: tstr .size (0..512),
-  ? current_description: tstr .size (0..1024),
   ? current_avatar_initials: tstr .size (0..16),
   ? current_avatar_ramp: uint32,
   ? num_members: uint32,
@@ -107,19 +128,23 @@ chat_ui.view_state_changed_event = {
 ; -- reactive list models (lcn_ui_model.cddl + CborListSource) --
 
 ; 1. Conversations list (sorted active-first, then newest-first by last_activity)
+;
+; texts_revision [G1035; Fable A2]: raised whenever the conversation's display
+; name (a nickname, else a group's name), its description or its preview changes,
+; and by nothing else (not by an unread count). It is a count the backend keeps,
+; not derived from the text. The view reads the texts again with
+; get_conversation_texts_to_show when it moves.
 chat_ui.conversation_row = {
   conversation_id: tstr .size (1..256),
-  display_name: tstr .size (0..512),
   last_activity: uint64,
   unread_total: uint32,
   is_group: bool,
   last_activity_display: tstr .size (0..64),
-  preview: tstr .size (0..640),
-  description: tstr .size (0..1024),
   avatar_initials: tstr .size (0..16),
   avatar_ramp: uint32,
   history_only: bool,
   peer_label: tstr .size (0..64),
+  texts_revision: uint64,
 }
 
 chat_ui.conversations_snapshot_request = {
@@ -146,9 +171,12 @@ chat_ui.conversations_delta_event = {
 }
 
 ; 2. Messages list (newest-first, for BottomToTop thread ListView)
+;
+; seq: the message's id in chat_module's chat.db [G1035], which
+; get_message_texts_to_show takes. A message's text never changes.
 chat_ui.message_row = {
+  seq: uint64,
   sender: tstr .size (0..256),
-  content: tstr .size (0..65536),
   timestamp: uint64,
   is_me: bool,
   same_sender_as_previous: bool,
@@ -220,9 +248,10 @@ chat_ui.members_delta_event = {
 
 ; -- one-shot events --
 
+; send_message_as_typed answers with the failure too, so the composer keeps its draft
+; until that answer arrives [G1035].
 chat_ui.send_failed_event = {
   conversation_id: tstr .size (1..256),
-  content: tstr .size (0..65536),
 }
 
 chat_ui.error_event = {
@@ -235,15 +264,6 @@ chat_ui.my_account_name_saved_event = {
 
 ; -- actions --
 
-chat_ui.init_chat_request = {
-  ? delivery_preset: tstr .size (0..128),
-  ? log_level: tstr .size (0..32),
-}
-
-chat_ui.init_chat_response =
-  { initialized: bool, chat_status: uint32 } /
-  { failure: chat_ui.failure }
-
 chat_ui.create_conversation_request = {
   peer_address: tstr .size (0..256),
 }
@@ -252,12 +272,13 @@ chat_ui.create_conversation_response =
   { convo_id: tstr .size (0..256) } /
   { failure: chat_ui.failure }
 
-chat_ui.create_group_conversation_request = {
+; Marked [G1035]: name and description are text a person wrote.
+chat_ui.create_group_conversation_as_typed_request = {
   name: tstr .size (0..256),
   description: tstr .size (0..1024),
 }
 
-chat_ui.create_group_conversation_response =
+chat_ui.create_group_conversation_as_typed_response =
   { convo_id: tstr .size (0..256) } /
   { failure: chat_ui.failure }
 
@@ -270,12 +291,13 @@ chat_ui.add_group_members_response =
   { added: bool } /
   { failure: chat_ui.failure }
 
-chat_ui.send_message_request = {
+; Marked [G1035].
+chat_ui.send_message_as_typed_request = {
   conversation_id: tstr .size (0..256),
   content: tstr .size (0..65536),
 }
 
-chat_ui.send_message_response =
+chat_ui.send_message_as_typed_response =
   { sent: bool } /
   { failure: chat_ui.failure }
 
@@ -321,12 +343,13 @@ chat_ui.set_debug_data_shown_response = {
   shown: bool,
 }
 
-chat_ui.set_conversation_nickname_request = {
+; Marked [G1035; Fable C3]: a nickname is a person's private label for someone.
+chat_ui.set_conversation_nickname_as_typed_request = {
   conversation_id: tstr .size (1..256),
   nickname: tstr .size (0..256),
 }
 
-chat_ui.set_conversation_nickname_response =
+chat_ui.set_conversation_nickname_as_typed_response =
   { updated: bool } /
   { failure: chat_ui.failure }
 
@@ -336,4 +359,50 @@ chat_ui.delete_conversation_request = {
 
 chat_ui.delete_conversation_response =
   { deleted: bool } /
+  { failure: chat_ui.failure }
+
+; -- marked texts to show [G1035; Fable A1, U1] --
+
+; Marked. The texts of messages the backend holds in its message list, by the
+; seq their rows carry, answered from the backend's memory [G1035]. A seq the
+; backend does not hold (another conversation's, or one dropped by a thread
+; switch) is left out of texts, and does not fail the batch [Fable A5].
+; seqs holds 1 to 64 seqs [G1035]; the backend answers invalid-argument for an
+; empty list or a longer one [IMPL: the CDDL subset has no bounded occurrence].
+; 64 texts of 64 KiB stay under the 8 MiB page bound [Fable C1].
+chat_ui.get_message_texts_to_show_request = {
+  conversation_id: tstr .size (1..256),
+  seqs: [* uint64],
+}
+
+chat_ui.message_text = {
+  seq: uint64,
+  content: tstr .size (0..65536),
+}
+
+chat_ui.get_message_texts_to_show_response =
+  { texts: [* chat_ui.message_text] } /
+  { failure: chat_ui.failure }
+
+; Marked. The texts of conversations the backend holds in its conversation list,
+; answered from the backend's memory [G1035]. An id the backend does not hold is
+; left out of conversations, and does not fail the batch [Fable A5]. A text the
+; conversation does not have is absent. display_name is the conversation's
+; nickname, else a group's name; a direct conversation without a nickname has
+; none, and the view shows its peer_label [G1035].
+; conversation_ids holds 1 to 64 ids [G1035]; the backend answers
+; invalid-argument for an empty list or a longer one [IMPL].
+chat_ui.get_conversation_texts_to_show_request = {
+  conversation_ids: [* tstr .size (1..256)],
+}
+
+chat_ui.conversation_texts = {
+  conversation_id: tstr .size (1..256),
+  ? display_name: tstr .size (0..512),
+  ? description: tstr .size (0..1024),
+  ? preview: tstr .size (0..640),
+}
+
+chat_ui.get_conversation_texts_to_show_response =
+  { conversations: [* chat_ui.conversation_texts] } /
   { failure: chat_ui.failure }

@@ -8,12 +8,14 @@
 #include <logos/view/cbor_list_source.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -47,10 +49,18 @@ public:
     ChatUiEngine(const ChatUiEngine&) = delete;
     ChatUiEngine& operator=(const ChatUiEngine&) = delete;
 
-    // Stops the background async worker cleanly (idempotent).
+    // Starts following chat_module [G1035]: the module's `_init` calls it. It returns at once; the
+    // worker reads chat_module's status, then its address and conversations, and asks again until
+    // chat_module answers. Before it, chat_status is stopped; after it, initialising until the
+    // first status read.
+    void start();
+
+    // Stops the background async worker cleanly and drops the lists, wiping their texts
+    // [G1035; Fable A4] (idempotent).
     void shutdown() noexcept;
 
-    // Waits until all currently queued async event follow-up tasks finish (useful in tests).
+    // Waits until all currently queued async tasks finish, and a start attempt that is due (useful
+    // in tests). A start attempt waiting out its back-off is not waited for.
     void drain_async_tasks();
 
     // View state & reactive list snapshots
@@ -62,15 +72,21 @@ public:
     ::chat_ui::Members_snapshot_response members_snapshot(
         const ::chat_ui::Members_snapshot_request& req) const;
 
+    // Marked texts to show, answered from the lists in memory [G1035; Fable A5]
+    ::chat_ui::Get_message_texts_to_show_response get_message_texts_to_show(
+        const ::chat_ui::Get_message_texts_to_show_request& req) const;
+    ::chat_ui::Get_conversation_texts_to_show_response get_conversation_texts_to_show(
+        const ::chat_ui::Get_conversation_texts_to_show_request& req) const;
+
     // Actions
-    ::chat_ui::Init_chat_response init_chat(const ::chat_ui::Init_chat_request& req);
     ::chat_ui::Create_conversation_response create_conversation(
         const ::chat_ui::Create_conversation_request& req);
-    ::chat_ui::Create_group_conversation_response create_group_conversation(
-        const ::chat_ui::Create_group_conversation_request& req);
+    ::chat_ui::Create_group_conversation_as_typed_response create_group_conversation_as_typed(
+        const ::chat_ui::Create_group_conversation_as_typed_request& req);
     ::chat_ui::Add_group_members_response add_group_members(
         const ::chat_ui::Add_group_members_request& req);
-    ::chat_ui::Send_message_response send_message(const ::chat_ui::Send_message_request& req);
+    ::chat_ui::Send_message_as_typed_response send_message_as_typed(
+        const ::chat_ui::Send_message_as_typed_request& req);
     ::chat_ui::Select_conversation_response select_conversation(
         const ::chat_ui::Select_conversation_request& req);
     ::chat_ui::Save_my_account_name_response save_my_account_name(
@@ -80,8 +96,8 @@ public:
     ::chat_ui::Refresh_debug_data_response refresh_debug_data();
     ::chat_ui::Set_debug_data_shown_response set_debug_data_shown(
         const ::chat_ui::Set_debug_data_shown_request& req);
-    ::chat_ui::Set_conversation_nickname_response set_conversation_nickname(
-        const ::chat_ui::Set_conversation_nickname_request& req);
+    ::chat_ui::Set_conversation_nickname_as_typed_response set_conversation_nickname_as_typed(
+        const ::chat_ui::Set_conversation_nickname_as_typed_request& req);
     ::chat_ui::Delete_conversation_response delete_conversation(
         const ::chat_ui::Delete_conversation_request& req);
 
@@ -97,14 +113,18 @@ public:
     void on_display_name_changed(const ChatDisplayNameChangedEv& ev);
 
 private:
+    // The texts are `SensitiveText`s: wiped when a record is dropped (a list reloaded, a thread
+    // switched, a conversation deleted, the engine shut down) or moved [G1035; Fable A4].
     struct ConversationRecord {
         std::string conversation_id;
-        std::string display_name;  // Explicit nickname or group name (empty -> derived)
-        std::string description;
+        SensitiveText nickname;     // The person's own label for it; empty when none
+        SensitiveText name;         // A group's name; empty for a direct conversation
+        SensitiveText description;  // A group's description
+        SensitiveText preview;      // Cut from the last message's text in memory
+        std::uint64_t texts_revision = 0u;  // [Fable A2] raised when one of the texts changes
         std::int64_t last_activity_ms = 0;
         std::uint32_t unread_total = 0u;
         bool is_group = false;
-        std::string preview;
         bool history_only = false;
         bool unread_for_invite = false;
         std::string protocol;
@@ -112,11 +132,11 @@ private:
     };
 
     struct MessageRecord {
-        std::string sender;  // Raw sender address (empty if is_me or unnamed)
-        std::string content;
+        std::uint64_t seq = 0u;  // chat_module's chat.db id [G1035]
+        std::string sender;      // Raw sender address (empty if is_me or unnamed)
+        SensitiveText content;
         std::int64_t timestamp_ms = 0;
         bool is_me = false;
-        std::string message_id;
         bool delivered = false;
     };
 
@@ -132,22 +152,37 @@ private:
     void enqueue_async(std::function<void()> task);
     void worker_loop();
 
+    // Start-up [G1035] (worker thread)
+    void schedule_start(std::chrono::milliseconds delay);
+    void start_attempt();
+    void note_start_problem(const std::string& problem);
+
     void emit_state_change(const ::chat_ui::View_state_changed_event& ev) const;
     void report_error(const std::string& message);
     void report_failure(const std::string& action, const std::string& reason);
+    // Sets chat_status from chat_module's delivery state; false for a state it does not know.
+    bool apply_delivery_state(const ChatDeliveryStateChangedEv& ev, bool& became_online);
+    void rehydrate_and_report();
 
     // Conversation model helpers (caller holds mu_)
-    std::string conversation_title_locked(const ConversationRecord& item) const;
+    static const std::string& conversation_display_name(const ConversationRecord& item);
     static std::string conversation_face(const ConversationRecord& item);
+    void raise_texts_revision_locked(ConversationRecord& item);
     ::chat_ui::Conversation_row build_conversation_row_locked(const ConversationRecord& item,
                                                               std::int64_t now) const;
     void sort_and_publish_conversations_locked();
     int find_conversation_index_locked(const std::string& convo_id) const;
-    void sync_current_conversation_meta_locked(::chat_ui::View_state_changed_event& ev);
+    bool sync_current_conversation_meta_locked(::chat_ui::View_state_changed_event& ev);
 
     // Message model helpers (caller holds mu_)
     ::chat_ui::Message_row build_message_row_locked(std::size_t idx, std::int64_t now) const;
     void publish_all_messages_locked();
+    void drop_messages_locked(const std::string& convo_id);
+
+    // chat_module's message events, on the worker so they keep their order [G1035]
+    void apply_message_event(const std::string& convo_id, std::uint64_t seq, std::int64_t when,
+                             const std::string& sender, bool from_self);
+    void apply_message_delivered(const std::string& convo_id, std::uint64_t seq);
 
     // Member model helpers (caller holds mu_)
     ::chat_ui::Member_row build_member_row_locked(const MemberRecord& item) const;
@@ -157,10 +192,11 @@ private:
     void record_display_name(const std::string& address, const std::string& display_name);
     void lookup_name_async(const std::string& address);
 
-    // Module read helpers (must NOT be called holding mu_)
+    // Module read helpers (must NOT be called holding mu_). Those that answer an optional give
+    // the failure's reason, and leave reporting it to the caller.
     void open_run_logs();
-    void refresh_my_address();
-    void rehydrate_conversations();
+    std::optional<std::string> refresh_my_address();
+    std::optional<std::string> rehydrate_conversations();
     bool show_conversation_messages(const std::string& convo_id);
     void refresh_debug_data_after(const std::string& convo_id);
 
@@ -181,8 +217,14 @@ private:
     logos::view::CborListSource<::chat_ui::Message_row> messages_;
     logos::view::CborListSource<::chat_ui::Member_row> members_;
 
-    bool module_initialised_ = false;
+    // chat_module answered a status read [G1035].
+    bool chat_ready_ = false;
+    // The address and the first conversation list are loaded.
     bool initial_snapshot_done_ = false;
+    bool logs_opened_ = false;
+    std::uint64_t texts_revision_counter_ = 0u;
+    // The conversation msg_items_ holds; set when a conversation is selected [G1035].
+    std::string msg_convo_id_;
     std::uint64_t thread_load_seq_ = 0u;
     std::uint64_t member_load_seq_ = 0u;
     std::string module_log_path_;
@@ -194,6 +236,11 @@ private:
     std::deque<std::function<void()>> worker_queue_;
     bool worker_stopping_ = false;
     bool worker_busy_ = false;
+    // A start attempt waiting for its time [G1035].
+    bool start_pending_ = false;
+    std::chrono::steady_clock::time_point start_due_{};
+    std::chrono::milliseconds start_backoff_{0};
+    std::string last_start_problem_;
     std::thread worker_thread_;
 };
 

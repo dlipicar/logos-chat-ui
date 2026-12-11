@@ -437,7 +437,13 @@ void write_json_value(std::string& out, const JsonValue& v, int indent_step, int
 
 std::string simplify_whitespace(std::string_view input) {
     std::string out;
-    out.reserve(input.size());
+    simplify_whitespace_into(input, out);
+    return out;
+}
+
+void simplify_whitespace_into(std::string_view input, std::string& out) {
+    out.clear();
+    out.reserve(input.size());  // never outgrown, so no buffer holding part of it is let go
     bool in_space = false;
     bool started = false;
     for (unsigned char c : input) {
@@ -452,7 +458,6 @@ std::string simplify_whitespace(std::string_view input) {
             started = true;
         }
     }
-    return out;
 }
 
 std::string utf8_left(std::string_view input, std::size_t max_chars) {

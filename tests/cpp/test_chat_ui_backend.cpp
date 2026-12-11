@@ -1,5 +1,9 @@
 // Comprehensive C++20 unit + C ABI contract test suite for `chat_ui_backend`
 // (`logos-chat-ui` on `logos-core-nim` / `logos-sdk-cpp` / `CborListSource`).
+//
+// [G1035] The engine's tests run against a fake chat_module (`MockChatClient`). They check that no
+// published payload carries a text a person wrote, and that the texts reach the view only through
+// the marked `*_to_show` methods.
 
 #include "chat_client_iface.hpp"
 #include "chat_module_client.hpp"
@@ -13,7 +17,9 @@
 
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +32,8 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -33,7 +41,7 @@
 
 namespace {
 
-int g_checks = 0;
+std::atomic<int> g_checks{0};  // the engine's worker checks too
 
 #define CHECK(cond)                                                                      \
     do {                                                                                 \
@@ -84,6 +92,22 @@ template <class Resp>
     return out;
 }
 
+// A word no event, view state, row, snapshot or error entry may carry [G1035; Fable C3, C6].
+constexpr const char* kPlanted = "PLANTEDqz7";
+
+chat_ui_backend::ChatMessageInfo make_msg(std::uint64_t seq, bool from_self, std::string content, std::uint64_t ts,
+                                          std::optional<std::string> sender, bool delivered = false) {
+    chat_ui_backend::ChatMessageInfo m;
+    m.seq = seq;
+    m.from_self = from_self;
+    m.content = chat_ui_backend::sensitive_text(std::move(content));
+    m.timestamp_ms = ts;
+    m.sender = std::move(sender);
+    m.delivered = delivered;
+    return m;
+}
+
+// A fake chat_module behind `chat_client_iface.hpp`, paging as chat_module's contract says.
 class MockChatClient final : public chat_ui_backend::IChatClient {
 public:
     using Unit = chat_ui_backend::Unit;
@@ -93,17 +117,22 @@ public:
     mutable std::mutex mu;
     chat_ui_backend::ChatEventSink sink;
 
-    bool init_should_fail = false;
     bool send_should_fail = false;
     bool set_name_should_fail = false;
-    int init_calls = 0;
+    int status_failures_left = 0;   // status() answers a route failure this many times
+    int address_failures_left = 0;  // get_address() answers account-error this many times
+    int status_calls = 0;
     int list_convo_calls = 0;
-    std::string last_preset;
+    int get_message_calls = 0;
+    std::size_t page_size = 0;      // 0: the limit asked for
+    std::uint64_t next_seq = 1000u;
+    std::string send_failure_detail = "peer unreachable";
     std::string my_address = "0xABCDEF1234567890abcdef";
     std::string log_path;
-    chat_ui_backend::ChatStatusInfo current_status{0u, "online", "", false};
+    chat_ui_backend::ChatStatusInfo current_status{0u, "online", ""};
     std::unordered_map<std::string, std::string> display_names;
     std::vector<chat_ui_backend::ChatConversationInfo> conversations;
+    // Oldest first, as chat.db keeps them.
     std::unordered_map<std::string, std::vector<chat_ui_backend::ChatMessageInfo>> messages_by_convo;
     std::unordered_map<std::string, std::vector<chat_ui_backend::ChatGroupMemberInfo>> members_by_convo;
     std::unordered_map<std::string, std::string> debug_json_by_convo;
@@ -112,17 +141,6 @@ public:
         std::lock_guard<std::mutex> lock(mu);
         sink = std::move(s);
     }
-
-    R<Unit> init(const std::optional<std::string>& delivery_preset,
-                 const std::optional<std::string>&) override {
-        std::lock_guard<std::mutex> lock(mu);
-        ++init_calls;
-        last_preset = delivery_preset.value_or("");
-        if (init_should_fail) return R<Unit>::failure("delivery-error", "boot failed");
-        return R<Unit>::success(Unit{});
-    }
-
-    R<Unit> shutdown() override { return R<Unit>::success(Unit{}); }
 
     R<std::string> get_log_path() override {
         std::lock_guard<std::mutex> lock(mu);
@@ -133,6 +151,10 @@ public:
 
     R<std::string> get_address() override {
         std::lock_guard<std::mutex> lock(mu);
+        if (address_failures_left > 0) {
+            --address_failures_left;
+            return R<std::string>::failure("account-error", "the account is not ready yet");
+        }
         return R<std::string>::success(my_address);
     }
 
@@ -168,8 +190,8 @@ public:
         chat_ui_backend::ChatConversationInfo c;
         c.convo_id = cid;
         c.kind = "group";
-        c.name = name;
-        c.description = desc;
+        c.name = chat_ui_backend::sensitive_text(name);
+        c.description = chat_ui_backend::sensitive_text(desc);
         c.protocol = "GroupV3";
         c.last_activity_ms = 1700000200000ULL;
         conversations.push_back(c);
@@ -186,17 +208,48 @@ public:
         return R<Unit>::success(Unit{});
     }
 
-    R<std::vector<chat_ui_backend::ChatConversationInfo>> list_conversations() override {
+    // The cursor is the index of the next conversation.
+    R<chat_ui_backend::ChatConversationPage> list_conversations(std::optional<std::uint64_t> after,
+                                                                std::optional<std::uint16_t> limit) override {
         std::lock_guard<std::mutex> lock(mu);
         ++list_convo_calls;
-        return R<std::vector<chat_ui_backend::ChatConversationInfo>>::success(conversations);
+        const std::size_t n = page_size != 0 ? page_size : limit.value_or(64u);
+        const std::size_t from = static_cast<std::size_t>(after.value_or(0u));
+        chat_ui_backend::ChatConversationPage page;
+        for (std::size_t i = from; i < conversations.size() && i < from + n; ++i) {
+            page.conversations.push_back(conversations[i]);
+        }
+        if (from + n < conversations.size()) page.next = from + n;
+        return R<chat_ui_backend::ChatConversationPage>::success(std::move(page));
     }
 
-    R<std::vector<chat_ui_backend::ChatMessageInfo>> get_messages(const std::string& convo_id) override {
+    R<chat_ui_backend::ChatMessagePage> get_messages(const std::string& convo_id, std::optional<std::uint64_t> before,
+                                                     std::optional<std::uint16_t> limit) override {
         std::lock_guard<std::mutex> lock(mu);
+        const std::size_t n = page_size != 0 ? page_size : limit.value_or(64u);
+        chat_ui_backend::ChatMessagePage page;
         auto it = messages_by_convo.find(convo_id);
-        if (it == messages_by_convo.end()) return R<std::vector<chat_ui_backend::ChatMessageInfo>>::success({});
-        return R<std::vector<chat_ui_backend::ChatMessageInfo>>::success(it->second);
+        if (it == messages_by_convo.end()) return R<chat_ui_backend::ChatMessagePage>::success(std::move(page));
+        std::vector<const chat_ui_backend::ChatMessageInfo*> eligible;
+        for (const auto& m : it->second) {
+            if (!before || m.seq < *before) eligible.push_back(&m);
+        }
+        const std::size_t first = eligible.size() > n ? eligible.size() - n : 0u;
+        for (std::size_t i = first; i < eligible.size(); ++i) page.messages.push_back(*eligible[i]);
+        page.older = first > 0u;
+        return R<chat_ui_backend::ChatMessagePage>::success(std::move(page));
+    }
+
+    R<chat_ui_backend::ChatMessageInfo> get_message(const std::string& convo_id, std::uint64_t seq) override {
+        std::lock_guard<std::mutex> lock(mu);
+        ++get_message_calls;
+        auto it = messages_by_convo.find(convo_id);
+        if (it != messages_by_convo.end()) {
+            for (const auto& m : it->second) {
+                if (m.seq == seq) return R<chat_ui_backend::ChatMessageInfo>::success(m);
+            }
+        }
+        return R<chat_ui_backend::ChatMessageInfo>::failure("not-found", "no such message");
     }
 
     R<std::vector<chat_ui_backend::ChatGroupMemberInfo>> list_group_members(const std::string& convo_id) override {
@@ -215,17 +268,21 @@ public:
         return R<std::string>::success(it->second);
     }
 
-    R<Unit> send_message(const std::string&, const std::string&) override {
+    // Records the message, as chat_module does before it answers; the test sends the event.
+    R<std::uint64_t> send_message(const std::string& convo_id, const std::string& content) override {
         std::lock_guard<std::mutex> lock(mu);
-        if (send_should_fail) return R<Unit>::failure("delivery-error", "peer unreachable");
-        return R<Unit>::success(Unit{});
+        if (send_should_fail) return R<std::uint64_t>::failure("delivery-error", send_failure_detail);
+        const std::uint64_t seq = next_seq++;
+        messages_by_convo[convo_id].push_back(make_msg(seq, true, content, 1700050000000ULL, std::nullopt));
+        set_preview_locked(convo_id, content);
+        return R<std::uint64_t>::success(seq);
     }
 
     R<Unit> set_conversation_nickname(const std::string& convo_id, const std::string& nickname) override {
         std::lock_guard<std::mutex> lock(mu);
         for (auto& c : conversations) {
             if (c.convo_id == convo_id) {
-                c.nickname = nickname;
+                c.nickname = chat_ui_backend::sensitive_text(nickname);
                 return R<Unit>::success(Unit{});
             }
         }
@@ -245,13 +302,233 @@ public:
 
     R<chat_ui_backend::ChatStatusInfo> status() override {
         std::lock_guard<std::mutex> lock(mu);
+        ++status_calls;
+        if (status_failures_left > 0) {
+            --status_failures_left;
+            return R<chat_ui_backend::ChatStatusInfo>::failure("not-ready", "no chat_module provider available");
+        }
         return R<chat_ui_backend::ChatStatusInfo>::success(current_status);
+    }
+
+    // Records a received message and answers its seq, as chat_module does before the event.
+    std::uint64_t record_received(const std::string& convo_id, std::string content, std::uint64_t ts,
+                                  const std::string& sender) {
+        std::lock_guard<std::mutex> lock(mu);
+        const std::uint64_t seq = next_seq++;
+        set_preview_locked(convo_id, content);
+        messages_by_convo[convo_id].push_back(make_msg(seq, false, std::move(content), ts, sender));
+        return seq;
+    }
+
+    // chat_module's preview is the last message's text.
+    void set_preview_locked(const std::string& convo_id, const std::string& content) {
+        for (auto& c : conversations) {
+            if (c.convo_id == convo_id) c.preview = chat_ui_backend::sensitive_text(content);
+        }
     }
 };
 
+// Everything the backend published, as the bytes a reader gets.
+struct Published {
+    std::mutex mu;
+    std::vector<std::pair<std::string, std::vector<std::uint8_t>>> events;
+    std::vector<std::string> error_messages;
+    std::vector<std::string> send_failed_ids;
+    int state_changes = 0;
+    int name_saved = 0;
+
+    template <class Ev>
+    void add_typed(const char* id, const Ev& ev) {
+        auto enc = ::logos::sdk::encode(ev);
+        CHECK(enc.has_value());  // the event checks against the contract
+        std::lock_guard<std::mutex> lock(mu);
+        events.emplace_back(id, std::move(*enc));
+    }
+
+    void add_raw(std::string_view id, std::span<const std::uint8_t> bytes) {
+        std::lock_guard<std::mutex> lock(mu);
+        events.emplace_back(std::string(id), std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
+    }
+
+    chat_ui_backend::EngineCallbacks callbacks() {
+        chat_ui_backend::EngineCallbacks cb;
+        cb.on_view_state_changed = [this](const ::chat_ui::View_state_changed_event& e) {
+            add_typed("chat_ui.view_state_changed_event", e);
+            std::lock_guard<std::mutex> lock(mu);
+            ++state_changes;
+        };
+        cb.on_error = [this](const ::chat_ui::Error_event& e) {
+            add_typed("chat_ui.error_event", e);
+            std::lock_guard<std::mutex> lock(mu);
+            error_messages.push_back(e.message);
+        };
+        cb.on_send_failed = [this](const ::chat_ui::Send_failed_event& e) {
+            add_typed("chat_ui.send_failed_event", e);
+            std::lock_guard<std::mutex> lock(mu);
+            send_failed_ids.push_back(e.conversation_id);
+        };
+        cb.on_my_account_name_saved = [this](const ::chat_ui::My_account_name_saved_event& e) {
+            add_typed("chat_ui.my_account_name_saved_event", e);
+            std::lock_guard<std::mutex> lock(mu);
+            ++name_saved;
+        };
+        cb.on_conversations_delta = [this](std::string_view id,
+                                           std::span<const std::uint8_t> b) -> ::logos::sdk::Result<void> {
+            add_raw(id, b);
+            return {};
+        };
+        cb.on_messages_delta = [this](std::string_view id,
+                                      std::span<const std::uint8_t> b) -> ::logos::sdk::Result<void> {
+            add_raw(id, b);
+            return {};
+        };
+        cb.on_members_delta = [this](std::string_view id,
+                                     std::span<const std::uint8_t> b) -> ::logos::sdk::Result<void> {
+            add_raw(id, b);
+            return {};
+        };
+        return cb;
+    }
+
+    std::size_t count(std::string_view id) {
+        std::lock_guard<std::mutex> lock(mu);
+        return static_cast<std::size_t>(std::count_if(events.begin(), events.end(),
+                                                      [&](const auto& e) { return e.first == id; }));
+    }
+};
+
+bool bytes_contain(std::span<const std::uint8_t> bytes, std::string_view word) {
+    const auto* b = reinterpret_cast<const char*>(bytes.data());
+    return std::string_view(b, bytes.size()).find(word) != std::string_view::npos;
+}
+
+// A key no published payload may have [G1035; Fable addendum N1, N2].
+bool forbidden_key(std::string_view k) {
+    return k == "content" || k == "preview" || k == "description" || k == "display_name" ||
+           k == "current_display_name" || k == "current_description" || k == "delivery_preset" ||
+           k == "delivery_adopted";
+}
+
+// Walks a decoded payload: no forbidden key, no text holding `word`.
+void check_tree(const ::logos::sdk::cbor::Value& v, std::string_view word, const std::string& where) {
+    using ::logos::sdk::cbor::Kind;
+    if (v.kind() == Kind::Text) {
+        if (v.text_view().find(word) != std::string_view::npos) {
+            std::cerr << "planted word in " << where << "\n";
+            std::abort();
+        }
+        ++g_checks;
+    } else if (v.kind() == Kind::Array) {
+        for (const auto& item : v.items()) check_tree(item, word, where);
+    } else if (v.kind() == Kind::Map) {
+        for (const auto& e : v.entries()) {
+            if (e.key.kind() == Kind::Text && forbidden_key(e.key.text_view())) {
+                std::cerr << "key " << e.key.text_view() << " in " << where << "\n";
+                std::abort();
+            }
+            check_tree(e.key, word, where);
+            check_tree(e.value, word, where);
+        }
+    }
+}
+
+template <class T>
+void check_typed(const T& value, std::string_view word, const std::string& where) {
+    auto enc = ::logos::sdk::encode(value);
+    CHECK(enc.has_value());
+    CHECK(!bytes_contain(*enc, word));
+    auto tree = ::logos::sdk::cbor::decode(*enc);
+    CHECK(tree.has_value());
+    check_tree(*tree, word, where);
+}
+
+// Decodes every event the backend published, each as its contract type, and walks it.
+void check_published(Published& pub, std::string_view word) {
+    std::lock_guard<std::mutex> lock(pub.mu);
+    CHECK(!pub.events.empty());
+    for (const auto& [id, bytes] : pub.events) {
+        CHECK(!bytes_contain(bytes, word));
+        bool typed = false;
+        if (id == "chat_ui.conversations_delta_event") {
+            typed = ::logos::sdk::decode<::chat_ui::Conversations_delta_event>(bytes).has_value();
+        } else if (id == "chat_ui.messages_delta_event") {
+            typed = ::logos::sdk::decode<::chat_ui::Messages_delta_event>(bytes).has_value();
+        } else if (id == "chat_ui.members_delta_event") {
+            typed = ::logos::sdk::decode<::chat_ui::Members_delta_event>(bytes).has_value();
+        } else if (id == "chat_ui.view_state_changed_event") {
+            typed = ::logos::sdk::decode<::chat_ui::View_state_changed_event>(bytes).has_value();
+        } else if (id == "chat_ui.send_failed_event") {
+            typed = ::logos::sdk::decode<::chat_ui::Send_failed_event>(bytes).has_value();
+        } else if (id == "chat_ui.error_event") {
+            typed = ::logos::sdk::decode<::chat_ui::Error_event>(bytes).has_value();
+        } else if (id == "chat_ui.my_account_name_saved_event") {
+            typed = ::logos::sdk::decode<::chat_ui::My_account_name_saved_event>(bytes).has_value();
+        }
+        if (!typed) std::cerr << "event " << id << " does not decode\n";
+        CHECK(typed);
+        auto tree = ::logos::sdk::cbor::decode(bytes);
+        CHECK(tree.has_value());
+        check_tree(*tree, word, id);
+    }
+}
+
+// Everything a reader of the unmarked surface sees: view state, the three snapshots, the error log.
+void check_unmarked_surface(const chat_ui_backend::ChatUiEngine& engine, std::string_view word) {
+    const auto vs = engine.get_view_state();
+    check_typed(vs, word, "view state");
+    for (const auto& e : vs.errors) CHECK(e.message.find(word) == std::string::npos);
+    check_typed(engine.conversations_snapshot({}), word, "conversations snapshot");
+    check_typed(engine.messages_snapshot({}), word, "messages snapshot");
+    check_typed(engine.members_snapshot({}), word, "members snapshot");
+}
+
+template <class Resp>
+auto ok_arm(const Resp& r) {
+    using Var = decltype(r.arm);
+    using T0 = std::variant_alternative_t<0, Var>;
+    if constexpr (!HasFailureField<T0>) {
+        CHECK(r.arm.index() == 0u);
+        return std::get<0>(r.arm);
+    } else {
+        CHECK(r.arm.index() == 1u);
+        return std::get<1>(r.arm);
+    }
+}
+
+std::optional<std::string> message_text(const chat_ui_backend::ChatUiEngine& engine, const std::string& convo,
+                                        std::uint64_t seq) {
+    ::chat_ui::Get_message_texts_to_show_request req;
+    req.conversation_id = convo;
+    req.seqs = {seq};
+    const auto ok = ok_arm(engine.get_message_texts_to_show(req));
+    for (const auto& t : ok.texts) {
+        if (t.seq == seq) return t.content;
+    }
+    return std::nullopt;
+}
+
+std::optional<::chat_ui::Conversation_texts> conversation_texts(const chat_ui_backend::ChatUiEngine& engine,
+                                                                 const std::string& convo) {
+    ::chat_ui::Get_conversation_texts_to_show_request req;
+    req.conversation_ids = {convo};
+    const auto ok = ok_arm(engine.get_conversation_texts_to_show(req));
+    for (const auto& c : ok.conversations) {
+        if (c.conversation_id == convo) return c;
+    }
+    return std::nullopt;
+}
+
+std::optional<::chat_ui::Conversation_row> conversation_row(const chat_ui_backend::ChatUiEngine& engine,
+                                                             const std::string& convo) {
+    for (const auto& r : engine.conversations_snapshot({}).rows) {
+        if (r.conversation_id == convo) return r;
+    }
+    return std::nullopt;
+}
+
 void test_identity_time_namebook_errorlog() {
     using namespace chat_ui_backend;
-    std::cout << "[1/4] Testing Identity, TimeFormat, NameBook, ErrorLog, SessionLogFiles, DebugData...\n";
+    std::cout << "[1/5] Testing Identity, TimeFormat, NameBook, ErrorLog, SessionLogFiles, DebugData...\n";
 
     // Identity
     CHECK(identity::short_label("0xABCDEF123456") == "0xABCDEF");
@@ -364,138 +641,176 @@ void test_identity_time_namebook_errorlog() {
     CHECK(synced_cnt != std::string::npos && behind_cnt != std::string::npos && synced_cnt < behind_cnt);
 }
 
-void test_engine_lifecycle_models_and_events() {
+// Waits until the engine's first lists are in, or `timeout_ms` passes.
+bool wait_started(chat_ui_backend::ChatUiEngine& engine, std::uint32_t status, int timeout_ms = 10000) {
+    for (int waited = 0; waited < timeout_ms; waited += 10) {
+        engine.drain_async_tasks();
+        const auto vs = engine.get_view_state();
+        if (vs.chat_status == status && !vs.my_address.empty() && engine.conversations_snapshot({}).total > 0u) {
+            engine.drain_async_tasks();
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+}
+
+bool has_error(const chat_ui_backend::ChatUiEngine& engine, const std::string& message, std::uint32_t count = 0u) {
+    for (const auto& e : engine.get_view_state().errors) {
+        if (e.message == message) return count == 0u || e.count == count;
+    }
+    return false;
+}
+
+std::uint64_t texts_revision(const chat_ui_backend::ChatUiEngine& engine, const std::string& convo) {
+    const auto row = conversation_row(engine, convo);
+    CHECK(row.has_value());
+    return row->texts_revision;
+}
+
+std::uint32_t unread(const chat_ui_backend::ChatUiEngine& engine, const std::string& convo) {
+    const auto row = conversation_row(engine, convo);
+    CHECK(row.has_value());
+    return row->unread_total;
+}
+
+void test_engine_start_lists_and_texts() {
     using namespace chat_ui_backend;
-    std::cout << "[2/4] Testing ChatUiEngine lifecycle, CborListSource models, sorting, grouping, and events...\n";
+    std::cout << "[2/5] Testing the start in _init, paged lists, rows without texts, texts to show, "
+                 "texts_revision, the planted word and the dropped texts...\n";
 
     auto mock = std::make_shared<MockChatClient>();
     constexpr std::int64_t now = 1700050000000LL;
     constexpr std::int64_t day = 86400000LL;
+    const std::string P = kPlanted;
+    const std::string bob = "0xBOB123456789";
 
-    // Seed mock with 3 conversations: 1 history_only (even with newer timestamp!), 2 active
+    // Two pages per list, and a start that has to be asked again three times.
+    mock->page_size = 2u;
+    mock->status_failures_left = 2;
+    mock->address_failures_left = 1;
+    mock->next_seq = 100u;
+
     ChatConversationInfo c_hist;
     c_hist.convo_id = "c-hist";
     c_hist.kind = "direct";
     c_hist.peer = "0xHIST00001111";
     c_hist.last_activity_ms = static_cast<std::uint64_t>(now);
     c_hist.history_only = true;
-    c_hist.preview = "Old session msg";
+    c_hist.preview = sensitive_text("Old session " + P);
 
     ChatConversationInfo c_dm;
     c_dm.convo_id = "c-dm";
     c_dm.kind = "direct";
-    c_dm.peer = "0xBOB123456789";
+    c_dm.peer = bob;
     c_dm.protocol = "DirectV1";
     c_dm.last_activity_ms = static_cast<std::uint64_t>(now - 5000);
-    c_dm.preview = "Hey\nthere";
+    c_dm.preview = sensitive_text("Hey\nthere " + P);
 
     ChatConversationInfo c_grp;
     c_grp.convo_id = "c-grp";
     c_grp.kind = "group";
-    c_grp.name = "Core Team";
-    c_grp.description = "Protocol chat";
+    c_grp.name = sensitive_text("Core Team " + P);
+    c_grp.description = sensitive_text("Protocol chat " + P);
     c_grp.protocol = "GroupV3";
     c_grp.last_activity_ms = static_cast<std::uint64_t>(now - 1000);
-    c_grp.preview = "Welcome";
+    c_grp.preview = sensitive_text("Welcome " + P);
 
     mock->conversations = {c_hist, c_dm, c_grp};
     mock->display_names[mock->my_address] = "Alice";
-    mock->display_names["0xBOB123456789"] = "Bob";
+    mock->display_names[bob] = "Bob";
 
-    mock->messages_by_convo["c-grp"] = {
-        {false, "Yesterday msg", static_cast<std::uint64_t>(now - day), "0xBOB123456789", "m0", false},
-        {false, "First today", static_cast<std::uint64_t>(now - 20000), "0xBOB123456789", "m1", false},
-        {false, "Second today same sender", static_cast<std::uint64_t>(now - 10000), "0xBOB123456789", "m2", false},
-        {true, "My reply", static_cast<std::uint64_t>(now - 5000), std::nullopt, "m3", false},
-    };
+    {
+        auto& grp = mock->messages_by_convo["c-grp"];
+        grp.push_back(make_msg(1u, false, "Yesterday " + P, static_cast<std::uint64_t>(now - day), bob));
+        grp.push_back(make_msg(2u, false, "First today " + P, static_cast<std::uint64_t>(now - 20000), bob));
+        grp.push_back(make_msg(3u, false, "Second today " + P, static_cast<std::uint64_t>(now - 10000), bob));
+        grp.push_back(make_msg(4u, true, "My reply " + P, static_cast<std::uint64_t>(now - 5000), std::nullopt));
+        mock->messages_by_convo["c-dm"].push_back(
+            make_msg(50u, false, "DM hello " + P, static_cast<std::uint64_t>(now - 6000), bob));
+    }
     mock->members_by_convo["c-grp"] = {
         {mock->my_address, false},
-        {"0xBOB123456789", false},
+        {bob, false},
         {"0xCHARLIE99999", true},
     };
     mock->debug_json_by_convo["c-grp"] =
         R"({"epoch":7,"epoch_fingerprint":"cafebabe","members":[{"account":"0xABCDEF1234567890abcdef","signer":"me","sync":"synced","epoch":7,"epoch_fingerprint":"cafebabe"}]})";
 
-    std::vector<std::string> convo_delta_ids;
-    std::vector<std::string> msg_delta_ids;
-    std::vector<std::string> member_delta_ids;
-    std::vector<std::string> error_msgs;
-    std::vector<std::pair<std::string, std::string>> send_failures;
-    int name_saved_events = 0;
-    int state_changes = 0;
-
-    EngineCallbacks cb;
-    cb.on_view_state_changed = [&](const ::chat_ui::View_state_changed_event&) { ++state_changes; };
-    cb.on_error = [&](const ::chat_ui::Error_event& e) { error_msgs.push_back(e.message); };
-    cb.on_send_failed = [&](const ::chat_ui::Send_failed_event& e) {
-        send_failures.emplace_back(e.conversation_id, e.content);
-    };
-    cb.on_my_account_name_saved = [&](const ::chat_ui::My_account_name_saved_event&) { ++name_saved_events; };
-    cb.on_conversations_delta = [&](std::string_view id, std::span<const std::uint8_t>) -> ::logos::sdk::Result<void> {
-        convo_delta_ids.emplace_back(id);
-        return {};
-    };
-    cb.on_messages_delta = [&](std::string_view id, std::span<const std::uint8_t>) -> ::logos::sdk::Result<void> {
-        msg_delta_ids.emplace_back(id);
-        return {};
-    };
-    cb.on_members_delta = [&](std::string_view id, std::span<const std::uint8_t>) -> ::logos::sdk::Result<void> {
-        member_delta_ids.emplace_back(id);
-        return {};
-    };
-
-    ChatUiEngine engine(mock, cb, [] { return now; });
-
-    // Initial state is Stopped
+    Published pub;
+    ChatUiEngine engine(mock, pub.callbacks(), [] { return now; });
     CHECK(engine.get_view_state().chat_status == kStatusStopped);
 
-    // Creating a DM while Stopped fails cleanly and records error
+    // Before the start, an action that needs chat fails cleanly.
     {
         ::chat_ui::Create_conversation_request req;
         req.peer_address = "0x1234";
-        auto res = engine.create_conversation(req);
-        CHECK(!is_ok_resp(res));
-        CHECK(!error_msgs.empty());
+        CHECK(!is_ok_resp(engine.create_conversation(req)));
+        CHECK(has_error(engine, "Failed to create DM: chat is not online"));
     }
 
-    // init_chat succeeds, loads address, names, conversations, and online status
+    // [G1035] The start: no init call, a status read asked again until chat_module answers.
+    engine.start();
+    CHECK(engine.get_view_state().chat_status == kStatusInitialising);
+    CHECK(wait_started(engine, kStatusOnline));
     {
-        ::chat_ui::Init_chat_request req;
-        req.delivery_preset = "logos.test";
-        auto res = engine.init_chat(req);
-        with_ok(res, [](const auto& ok) {
-            CHECK(ok.initialized);
-            CHECK(ok.chat_status == kStatusOnline);
-        });
-        engine.drain_async_tasks();
+        const auto st = engine.get_view_state();
+        CHECK(st.chat_status == kStatusOnline);
+        CHECK(st.my_address == mock->my_address);
+        CHECK(st.my_label == "0xABCDEF");
+        CHECK(st.my_initials == "0x");
+        CHECK(st.my_account_name == "Alice");
+        std::lock_guard<std::mutex> lock(mock->mu);
+        CHECK(mock->status_calls >= 4);
+        CHECK(mock->list_convo_calls == 2);  // 3 conversations, 2 a page
     }
+    // A reason asked again is reported once; chat_module's detail is the reason.
+    CHECK(has_error(engine, "Could not reach the chat module: no chat_module provider available", 1u));
+    CHECK(has_error(engine, "Failed to get your address: the account is not ready yet", 1u));
 
-    const auto st = engine.get_view_state();
-    CHECK(st.chat_status == kStatusOnline);
-    CHECK(st.my_address == mock->my_address);
-    CHECK(st.my_label == "0xABCDEF");
-    CHECK(st.my_initials == "0x");
-    CHECK(st.my_account_name == "Alice");
-    CHECK(state_changes > 0);
-
-    // Conversations sorted: active newest-first (c-grp, c-dm), then history_only (c-hist)
+    // Rows: sorted, keyed, with no texts. The texts come from get_conversation_texts_to_show.
     {
         const auto csnap = engine.conversations_snapshot({});
         CHECK(csnap.total == 3u);
         CHECK(csnap.rows[0].conversation_id == "c-grp");
-        CHECK(csnap.rows[0].display_name == "Core Team");
         CHECK(csnap.rows[0].is_group);
-        CHECK(!csnap.rows[0].history_only);
         CHECK(csnap.rows[1].conversation_id == "c-dm");
-        CHECK(csnap.rows[1].display_name == "Bob");  // resolved from NameBook!
-        CHECK(csnap.rows[1].preview == "Hey there");  // simplified!
+        CHECK(csnap.rows[1].peer_label == "0xBOB123");
         CHECK(csnap.rows[2].conversation_id == "c-hist");
         CHECK(csnap.rows[2].history_only);
-        CHECK(!convo_delta_ids.empty());
-        CHECK(convo_delta_ids.back() == "chat_ui.conversations_delta_event");
+        CHECK(csnap.rows[0].texts_revision != 0u);
+        CHECK(csnap.rows[0].texts_revision != csnap.rows[1].texts_revision);
+        CHECK(csnap.rows[1].texts_revision != csnap.rows[2].texts_revision);
+
+        const auto grp = conversation_texts(engine, "c-grp");
+        CHECK(grp.has_value());
+        CHECK(grp->display_name == "Core Team " + P);
+        CHECK(grp->description == "Protocol chat " + P);
+        CHECK(grp->preview == "Welcome " + P);
+        // A direct conversation without a nickname has no display_name: the view shows peer_label.
+        const auto dm = conversation_texts(engine, "c-dm");
+        CHECK(dm.has_value());
+        CHECK(!dm->display_name.has_value());
+        CHECK(!dm->description.has_value());
+        CHECK(dm->preview == "Hey there " + P);
+
+        // [Fable A5] An id the backend does not hold is left out; a repeated id is answered once.
+        ::chat_ui::Get_conversation_texts_to_show_request req;
+        req.conversation_ids = {"c-grp", "c-missing", "c-dm", "c-grp"};
+        const auto ok = ok_arm(engine.get_conversation_texts_to_show(req));
+        CHECK(ok.conversations.size() == 2u);
+        CHECK(ok.conversations[0].conversation_id == "c-grp");
+        CHECK(ok.conversations[1].conversation_id == "c-dm");
+
+        req.conversation_ids.clear();
+        CHECK(get_failure(engine.get_conversation_texts_to_show(req)).code == "invalid-argument");
+        req.conversation_ids.assign(65u, "c-grp");
+        CHECK(get_failure(engine.get_conversation_texts_to_show(req)).code == "invalid-argument");
+        req.conversation_ids.assign(64u, "c-grp");
+        CHECK(ok_arm(engine.get_conversation_texts_to_show(req)).conversations.size() == 1u);
     }
 
-    // Select group conversation -> loads messages newest-first with day separators & grouping + members
+    // Selecting the group reads its messages a page at a time, newest first in the list.
     {
         ::chat_ui::Select_conversation_request req;
         req.conversation_id = "c-grp";
@@ -506,169 +821,322 @@ void test_engine_lifecycle_models_and_events() {
         CHECK(vs.current_conversation_id == "c-grp");
         CHECK(vs.loaded_conversation_id == "c-grp");
         CHECK(vs.current_is_group);
-        CHECK(vs.current_display_name == "Core Team");
         CHECK(vs.current_protocol == "GroupV3");
         CHECK(vs.num_members == 2u);
         CHECK(vs.num_pending_members == 1u);
 
         const auto msnap = engine.messages_snapshot({});
         CHECK(msnap.total == 4u);
-        // Row 0 = newest ("My reply"), Row 1 = "Second today same sender", Row 2 = "First today", Row 3 = "Yesterday msg"
-        CHECK(msnap.rows[0].content == "My reply");
+        CHECK(msnap.rows[0].seq == 4u);
         CHECK(msnap.rows[0].is_me);
         CHECK(msnap.rows[0].sender == "Me");
         CHECK(!msnap.rows[0].same_sender_as_previous);
         CHECK(!msnap.rows[0].show_day_separator);
-
-        CHECK(msnap.rows[1].content == "Second today same sender");
+        CHECK(msnap.rows[1].seq == 3u);
         CHECK(msnap.rows[1].same_sender_as_previous);
-        CHECK(!msnap.rows[1].show_day_separator);
         CHECK(msnap.rows[1].sender_name == "Bob");
-
-        CHECK(msnap.rows[2].content == "First today");
-        CHECK(!msnap.rows[2].same_sender_as_previous);  // broken by day boundary!
+        CHECK(msnap.rows[2].seq == 2u);
+        CHECK(!msnap.rows[2].same_sender_as_previous);  // broken by the day boundary
         CHECK(msnap.rows[2].show_day_separator);
         CHECK(msnap.rows[2].day_label == "Today");
-
-        CHECK(msnap.rows[3].content == "Yesterday msg");
-        CHECK(msnap.rows[3].show_day_separator);
+        CHECK(msnap.rows[3].seq == 1u);
         CHECK(msnap.rows[3].day_label == "Yesterday");
 
         const auto rsnap = engine.members_snapshot({});
         CHECK(rsnap.total == 3u);
-        CHECK(rsnap.rows[0].is_self && !rsnap.rows[0].pending && rsnap.rows[0].account_name == "Alice");
-        CHECK(!rsnap.rows[1].is_self && !rsnap.rows[1].pending && rsnap.rows[1].account_name == "Bob");
+        CHECK(rsnap.rows[0].is_self && rsnap.rows[0].account_name == "Alice");
+        CHECK(rsnap.rows[1].account_name == "Bob");
         CHECK(rsnap.rows[2].pending);
-        CHECK(!msg_delta_ids.empty());
-        CHECK(!member_delta_ids.empty());
     }
 
-    // Live message_sent + message_delivered + duplicate suppression
+    // get_message_texts_to_show: the seqs of the rows; another conversation's seq, a seq not held,
+    // and a conversation not shown are left out, not failed [Fable A5].
     {
-        engine.on_message_sent({"c-grp", "Hello group!", static_cast<std::uint64_t>(now), "m4"});
-        engine.on_message_sent({"c-grp", "Hello group!", static_cast<std::uint64_t>(now), "m4"});  // dup dropped
-        CHECK(engine.messages_snapshot({}).total == 5u);
-        CHECK(!engine.messages_snapshot({}).rows[0].delivered);
+        CHECK(message_text(engine, "c-grp", 4u) == "My reply " + P);
+        CHECK(message_text(engine, "c-grp", 1u) == "Yesterday " + P);
 
-        engine.on_message_delivered({"c-grp", "m4"});
-        CHECK(engine.messages_snapshot({}).rows[0].delivered);
+        ::chat_ui::Get_message_texts_to_show_request req;
+        req.conversation_id = "c-grp";
+        req.seqs = {4u, 50u, 999u, 1u, 4u};
+        const auto ok = ok_arm(engine.get_message_texts_to_show(req));
+        CHECK(ok.texts.size() == 2u);
+        CHECK(ok.texts[0].seq == 4u && ok.texts[0].content == "My reply " + P);
+        CHECK(ok.texts[1].seq == 1u && ok.texts[1].content == "Yesterday " + P);
+        CHECK(!message_text(engine, "c-dm", 50u).has_value());
+
+        req.seqs.clear();
+        CHECK(get_failure(engine.get_message_texts_to_show(req)).code == "invalid-argument");
+        req.seqs.assign(65u, 4u);
+        CHECK(get_failure(engine.get_message_texts_to_show(req)).code == "invalid-argument");
     }
 
-    // Background message increments unread; incoming invite dedups first message
+    // A sent message reaches the list through message_sent_event, by its seq; the text is read with
+    // get_message. A repeated event adds no second row.
     {
-        engine.on_message_received({"c-dm", "Ping 1", static_cast<std::uint64_t>(now + 1000), "0xBOB123456789"});
-        const auto csnap = engine.conversations_snapshot({});
-        // c-dm is now newest active conversation!
-        CHECK(csnap.rows[0].conversation_id == "c-dm");
-        CHECK(csnap.rows[0].unread_total == 1u);
-
-        // Incoming invite marks unread=1, and its first message keeps unread=1
-        engine.on_conversation_created({"c-inv", false, "0xNEW", "group", "Invited Group", ""});
-        {
-            const auto s = engine.conversations_snapshot({});
-            bool found = false;
-            for (const auto& r : s.rows) {
-                if (r.conversation_id == "c-inv") {
-                    CHECK(r.unread_total == 1u);
-                    found = true;
-                }
-            }
-            CHECK(found);
-        }
-        engine.on_message_received({"c-inv", "Welcome!", static_cast<std::uint64_t>(now + 2000), "0xNEW"});
-        {
-            const auto s = engine.conversations_snapshot({});
-            for (const auto& r : s.rows) {
-                if (r.conversation_id == "c-inv") CHECK(r.unread_total == 1u);
-            }
-        }
-        engine.on_message_received({"c-inv", "Second!", static_cast<std::uint64_t>(now + 3000), "0xNEW"});
-        {
-            const auto s = engine.conversations_snapshot({});
-            for (const auto& r : s.rows) {
-                if (r.conversation_id == "c-inv") CHECK(r.unread_total == 2u);
-            }
-        }
+        const std::uint64_t rev_before = texts_revision(engine, "c-grp");
+        ::chat_ui::Send_message_as_typed_request req;
+        req.conversation_id = "c-grp";
+        req.content = "Hello group " + P;
+        with_ok(engine.send_message_as_typed(req), [](const auto& ok) { CHECK(ok.sent); });
+        engine.on_message_sent({"c-grp", 100u, static_cast<std::uint64_t>(now)});
+        engine.on_message_sent({"c-grp", 100u, static_cast<std::uint64_t>(now)});
         engine.drain_async_tasks();
+        auto msnap = engine.messages_snapshot({});
+        CHECK(msnap.total == 5u);
+        CHECK(msnap.rows[0].seq == 100u);
+        CHECK(msnap.rows[0].is_me);
+        CHECK(!msnap.rows[0].delivered);
+        CHECK(message_text(engine, "c-grp", 100u) == "Hello group " + P);
+
+        engine.on_message_delivered({"c-grp", 100u});
+        engine.drain_async_tasks();
+        CHECK(engine.messages_snapshot({}).rows[0].delivered);
+
+        // [Fable A2] The preview changed, cut from the text in memory: texts_revision moves.
+        CHECK(texts_revision(engine, "c-grp") > rev_before);
+        CHECK(conversation_texts(engine, "c-grp")->preview == "Hello group " + P);
+        CHECK(unread(engine, "c-grp") == 0u);
     }
 
-    // send_message failure emits send_failed_event
+    // A message in another conversation: unread rises, and so does texts_revision with the preview.
+    // The same preview again moves unread only.
+    {
+        const std::uint64_t rev0 = texts_revision(engine, "c-dm");
+        const std::uint64_t s1 = mock->record_received("c-dm", "Ping " + P, static_cast<std::uint64_t>(now + 1000), bob);
+        engine.on_message_received({"c-dm", s1, static_cast<std::uint64_t>(now + 1000), bob});
+        engine.drain_async_tasks();
+        CHECK(engine.conversations_snapshot({}).rows[0].conversation_id == "c-dm");
+        CHECK(unread(engine, "c-dm") == 1u);
+        const std::uint64_t rev1 = texts_revision(engine, "c-dm");
+        CHECK(rev1 > rev0);
+        CHECK(conversation_texts(engine, "c-dm")->preview == "Ping " + P);
+
+        const std::uint64_t s2 = mock->record_received("c-dm", "Ping " + P, static_cast<std::uint64_t>(now + 2000), bob);
+        engine.on_message_received({"c-dm", s2, static_cast<std::uint64_t>(now + 2000), bob});
+        engine.drain_async_tasks();
+        CHECK(unread(engine, "c-dm") == 2u);
+        CHECK(texts_revision(engine, "c-dm") == rev1);
+        // The thread shown is the group's: the DM's seqs are not answered.
+        CHECK(!message_text(engine, "c-dm", s1).has_value());
+    }
+
+    // An event naming a seq chat_module does not hold: a reason in the error log, no row.
+    {
+        engine.on_message_received({"c-grp", 777u, static_cast<std::uint64_t>(now + 2500), bob});
+        engine.drain_async_tasks();
+        CHECK(has_error(engine, "Could not read a message: no such message"));
+        CHECK(engine.messages_snapshot({}).total == 5u);
+    }
+
+    // A nickname moves texts_revision and is the display_name.
+    {
+        const std::uint64_t rev0 = texts_revision(engine, "c-dm");
+        const std::uint32_t unread0 = unread(engine, "c-dm");
+        ::chat_ui::Set_conversation_nickname_as_typed_request req;
+        req.conversation_id = "c-dm";
+        req.nickname = "Bobby " + P;
+        with_ok(engine.set_conversation_nickname_as_typed(req), [](const auto& ok) { CHECK(ok.updated); });
+        CHECK(texts_revision(engine, "c-dm") > rev0);
+        CHECK(unread(engine, "c-dm") == unread0);
+        CHECK(conversation_texts(engine, "c-dm")->display_name == "Bobby " + P);
+
+        // The same nickname again changes nothing.
+        const std::uint64_t rev1 = texts_revision(engine, "c-dm");
+        with_ok(engine.set_conversation_nickname_as_typed(req), [](const auto& ok) { CHECK(ok.updated); });
+        CHECK(texts_revision(engine, "c-dm") == rev1);
+    }
+
+    // A group renamed in chat_module: the reload moves texts_revision; the other rows keep theirs.
+    {
+        const std::uint64_t grp0 = texts_revision(engine, "c-grp");
+        const std::uint64_t dm0 = texts_revision(engine, "c-dm");
+        const std::uint64_t hist0 = texts_revision(engine, "c-hist");
+        {
+            std::lock_guard<std::mutex> lock(mock->mu);
+            for (auto& c : mock->conversations) {
+                if (c.convo_id == "c-grp") c.name = sensitive_text("Core Team 2 " + P);
+            }
+        }
+        engine.on_conversation_updated("c-grp");
+        engine.drain_async_tasks();
+        CHECK(texts_revision(engine, "c-grp") > grp0);
+        CHECK(texts_revision(engine, "c-dm") == dm0);
+        CHECK(texts_revision(engine, "c-hist") == hist0);
+        CHECK(conversation_texts(engine, "c-grp")->display_name == "Core Team 2 " + P);
+        CHECK(unread(engine, "c-dm") == 2u);  // a reload keeps unread
+    }
+
+    // An invite: unread 1, which its first message keeps; the second counts.
+    {
+        ChatConversationInfo c_inv;
+        c_inv.convo_id = "c-inv";
+        c_inv.kind = "group";
+        c_inv.name = sensitive_text("Invited " + P);
+        c_inv.last_activity_ms = static_cast<std::uint64_t>(now + 2600);
+        {
+            std::lock_guard<std::mutex> lock(mock->mu);
+            mock->conversations.push_back(c_inv);
+        }
+        engine.on_conversation_created({"c-inv", false, "0xNEW", "group"});
+        engine.drain_async_tasks();
+        CHECK(unread(engine, "c-inv") == 1u);
+        CHECK(conversation_texts(engine, "c-inv")->display_name == "Invited " + P);
+
+        const std::uint64_t s1 = mock->record_received("c-inv", "Welcome " + P, static_cast<std::uint64_t>(now + 3000), "0xNEW");
+        engine.on_message_received({"c-inv", s1, static_cast<std::uint64_t>(now + 3000), "0xNEW"});
+        engine.drain_async_tasks();
+        CHECK(unread(engine, "c-inv") == 1u);
+        const std::uint64_t s2 = mock->record_received("c-inv", "Second " + P, static_cast<std::uint64_t>(now + 4000), "0xNEW");
+        engine.on_message_received({"c-inv", s2, static_cast<std::uint64_t>(now + 4000), "0xNEW"});
+        engine.drain_async_tasks();
+        CHECK(unread(engine, "c-inv") == 2u);
+    }
+
+    // A failed send: chat_module's failure detail is the reason; the text goes nowhere but back to
+    // chat_module [G1035; Fable C6].
     {
         mock->send_should_fail = true;
-        ::chat_ui::Send_message_request req;
+        ::chat_ui::Send_message_as_typed_request req;
         req.conversation_id = "c-grp";
-        req.content = "Retry me";
-        auto res = engine.send_message(req);
+        req.content = "Retry " + P;
+        const auto res = engine.send_message_as_typed(req);
         CHECK(!is_ok_resp(res));
         CHECK(get_failure(res).code == "delivery-error");
-        CHECK(send_failures.size() == 1u);
-        CHECK(send_failures[0].first == "c-grp" && send_failures[0].second == "Retry me");
+        CHECK(get_failure(res).detail == std::optional<std::string>("peer unreachable"));
+        check_typed(res, P, "send failure response");
+        {
+            std::lock_guard<std::mutex> lock(pub.mu);
+            CHECK(pub.send_failed_ids == std::vector<std::string>{"c-grp"});
+        }
+        CHECK(has_error(engine, "Failed to send message: peer unreachable"));
         mock->send_should_fail = false;
     }
 
-    // save_my_account_name success + failure + display_name_changed propagation
+    // The account name, its failure, and a published name reaching the view state.
     {
         ::chat_ui::Save_my_account_name_request req;
         req.name = "Alice Prime";
         with_ok(engine.save_my_account_name(req), [](const auto& ok) { CHECK(ok.saved); });
-        CHECK(name_saved_events == 1);
+        CHECK(pub.name_saved == 1);
         engine.on_display_name_changed({mock->my_address, "Alice Prime"});
         CHECK(engine.get_view_state().my_account_name == "Alice Prime");
 
         mock->set_name_should_fail = true;
         req.name = "BadName";
-        auto fail_res = engine.save_my_account_name(req);
-        CHECK(!is_ok_resp(fail_res));
+        CHECK(!is_ok_resp(engine.save_my_account_name(req)));
         CHECK(engine.get_view_state().my_account_name_problem == "name rejected");
         mock->set_name_should_fail = false;
     }
 
-    // set_debug_data_shown triggers debug data load
+    // Debug data.
     {
         ::chat_ui::Set_debug_data_shown_request req;
         req.shown = true;
-        auto res = engine.set_debug_data_shown(req);
-        CHECK(res.shown);
+        CHECK(engine.set_debug_data_shown(req).shown);
         const auto dbg = engine.get_view_state().debug_data_json;
         CHECK(dbg.find("\"epoch\":7") != std::string::npos);
         CHECK(dbg.find("\"epochFingerprint\":\"cafebabe\"") != std::string::npos);
     }
 
-    // set_conversation_nickname & delete_conversation
-    {
-        ::chat_ui::Set_conversation_nickname_request nick_req;
-        nick_req.conversation_id = "c-grp";
-        nick_req.nickname = "Renamed Team";
-        with_ok(engine.set_conversation_nickname(nick_req), [](const auto& ok) { CHECK(ok.updated); });
-        CHECK(engine.get_view_state().current_display_name == "Renamed Team");
+    // [G1035; Fable C3, C6] The planted word is in no event, row, snapshot, view state or error entry.
+    check_published(pub, P);
+    check_unmarked_surface(engine, P);
 
-        ::chat_ui::Delete_conversation_request del_req;
-        del_req.conversation_id = "c-grp";
-        with_ok(engine.delete_conversation(del_req), [](const auto& ok) { CHECK(ok.deleted); });
-        engine.on_conversation_deleted("c-grp");
+    // [G1035; Fable A4] A thread switch drops the last thread's texts: its seqs are not answered.
+    {
+        CHECK(message_text(engine, "c-grp", 100u).has_value());
+        ::chat_ui::Select_conversation_request req;
+        req.conversation_id = "c-dm";
+        with_ok(engine.select_conversation(req), [](const auto& ok) { CHECK(ok.selected); });
+        engine.drain_async_tasks();
+        CHECK(!message_text(engine, "c-grp", 100u).has_value());
+        CHECK(!message_text(engine, "c-grp", 4u).has_value());
+        CHECK(message_text(engine, "c-dm", 50u) == "DM hello " + P);
+        const auto msnap = engine.messages_snapshot({});
+        CHECK(msnap.total == 3u);  // 50 and the two pings
+        for (const auto& row : msnap.rows) CHECK(row.seq != 100u && row.seq != 4u);
+        CHECK(unread(engine, "c-dm") == 0u);
+    }
+
+    // [G1035; Fable A4] A deleted conversation's texts go with it.
+    {
+        ::chat_ui::Delete_conversation_request req;
+        req.conversation_id = "c-dm";
+        with_ok(engine.delete_conversation(req), [](const auto& ok) { CHECK(ok.deleted); });
+        engine.on_conversation_deleted("c-dm");
+        engine.drain_async_tasks();
         CHECK(engine.get_view_state().current_conversation_id.empty());
         CHECK(engine.messages_snapshot({}).total == 0u);
         CHECK(engine.members_snapshot({}).total == 0u);
-        CHECK(engine.get_view_state().debug_data_json.empty());
+        CHECK(!conversation_row(engine, "c-dm").has_value());
+        CHECK(!conversation_texts(engine, "c-dm").has_value());
+        CHECK(!message_text(engine, "c-dm", 50u).has_value());
+        CHECK(conversation_texts(engine, "c-grp").has_value());
     }
 
-    // Reconnect (Offline -> Online) triggers rehydrate
+    // Back online: the lists are read again; unchanged texts keep their revision.
     {
-        const int before = mock->list_convo_calls;
-        engine.on_delivery_state_changed({"offline", "", false});
+        const std::uint64_t grp0 = texts_revision(engine, "c-grp");
+        int before = 0;
+        {
+            std::lock_guard<std::mutex> lock(mock->mu);
+            before = mock->list_convo_calls;
+        }
+        engine.on_delivery_state_changed({"offline", ""});
         CHECK(engine.get_view_state().chat_status == kStatusOffline);
-        engine.on_delivery_state_changed({"online", "", true});
+        engine.on_delivery_state_changed({"online", ""});
         engine.drain_async_tasks();
         CHECK(engine.get_view_state().chat_status == kStatusOnline);
-        CHECK(engine.get_view_state().delivery_adopted);
-        CHECK(mock->list_convo_calls > before);
+        {
+            std::lock_guard<std::mutex> lock(mock->mu);
+            CHECK(mock->list_convo_calls > before);
+        }
+        CHECK(texts_revision(engine, "c-grp") == grp0);
     }
 
+    check_published(pub, P);
+    check_unmarked_surface(engine, P);
+
+    // [G1035; Fable A4] At destroy the lists go with their texts.
     engine.shutdown();
+    CHECK(!conversation_texts(engine, "c-grp").has_value());
+}
+
+// A start that chat_module never answers leaves the engine initialising, and its shutdown does not wait
+// for an attempt.
+void test_engine_start_without_chat_module() {
+    using namespace chat_ui_backend;
+    std::cout << "[3/5] Testing a start chat_module never answers, and its shutdown...\n";
+    auto mock = std::make_shared<MockChatClient>();
+    mock->status_failures_left = 1000000;
+    Published pub;
+    ChatUiEngine engine(mock, pub.callbacks());
+    engine.start();
+    for (int waited = 0; waited < 5000; waited += 10) {
+        if (has_error(engine, "Could not reach the chat module: no chat_module provider available")) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(has_error(engine, "Could not reach the chat module: no chat_module provider available", 1u));
+    CHECK(engine.get_view_state().chat_status == kStatusInitialising);
+
+    // A delivery event while waiting: chat_module answers, so the start is tried again at once.
+    mock->status_failures_left = 0;
+    engine.on_delivery_state_changed({"online", ""});
+    for (int waited = 0; waited < 5000 && engine.conversations_snapshot({}).revision == 0u; waited += 10) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    engine.drain_async_tasks();
+    CHECK(engine.get_view_state().chat_status == kStatusOnline);
+    CHECK(engine.get_view_state().my_address == mock->my_address);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    engine.shutdown();
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+    check_published(pub, kPlanted);
 }
 
 void test_chat_module_contract_root_nonzero() {
-    std::cout << "[3/4] Testing frozen chat_module v1 contract document root...\n";
+    std::cout << "[4/5] Testing chat_module's contract document root...\n";
     const auto& root = ::logos::sdk::gen::doc_chat::document.root;
     bool any_nonzero = false;
     for (std::uint8_t b : root) {
@@ -678,7 +1146,10 @@ void test_chat_module_contract_root_nonzero() {
 }
 
 struct CabiHarness {
+    // The engine's worker publishes too, so the list is read and written under `mu`.
+    static inline std::mutex mu;
     static inline std::vector<std::pair<std::string, std::vector<std::uint8_t>>> published_events;
+
 
     static logos_result_t stub_call(const logos_runtime_control_binding_t*, const char*,
                                     const std::uint8_t*, std::size_t, std::uint8_t**, std::size_t*) {
@@ -730,14 +1201,18 @@ struct CabiHarness {
     }
     static logos_error_code_t stub_publish(void*, const char* ev_id,
                                            const std::uint8_t* data, std::size_t len) {
+        std::lock_guard<std::mutex> lock(mu);
         published_events.emplace_back(std::string(ev_id), std::vector<std::uint8_t>(data, data + len));
         return LOGOS_OK;
     }
 };
 
 void test_c_abi_dlopen_contract(const char* lib_path) {
-    std::cout << "[4/4] Testing C ABI dlopen lifecycle & CBOR dispatch on " << lib_path << "...\n";
-    CabiHarness::published_events.clear();
+    std::cout << "[5/5] Testing C ABI dlopen lifecycle & CBOR dispatch on " << lib_path << "...\n";
+    {
+        std::lock_guard<std::mutex> lock(CabiHarness::mu);
+        CabiHarness::published_events.clear();
+    }
     void* handle = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         std::cerr << "dlopen failed: " << dlerror() << "\n";
@@ -787,8 +1262,12 @@ void test_c_abi_dlopen_contract(const char* lib_path) {
     init_in.state_dir = nullptr;
     init_in.invocation_access = logos_invocation_access_t{&inv_ctx, &CabiHarness::stub_current};
 
+    // [G1035] The backend starts in `_init`, and `_init` waits on nothing: with no chat_module
+    // provider it returns at once, and the engine keeps asking from its worker.
     void* inst = nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
     logos_result_t ir = fn_init(&init_in, &inst);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
     CHECK(ir.code == LOGOS_OK && inst != nullptr);
 
     const std::uint8_t empty_map[] = {0xa0};
@@ -801,8 +1280,67 @@ void test_c_abi_dlopen_contract(const char* lib_path) {
         CHECK(cr.code == LOGOS_OK && out_ptr != nullptr && out_len > 0);
         auto dec = ::logos::sdk::decode<::chat_ui::Get_view_state_response>(std::span(out_ptr, out_len));
         CHECK(dec.has_value());
-        CHECK(dec->chat_status == chat_ui_backend::kStatusStopped);
-        CHECK(dec->delivery_preset == "logos.test");
+        CHECK(dec->chat_status == chat_ui_backend::kStatusInitialising);
+        fn_free(inst, out_ptr);
+    }
+
+    // The reason the start waits reaches the error log, from the worker.
+    {
+        bool reported = false;
+        for (int waited = 0; waited < 5000 && !reported; waited += 10) {
+            {
+                std::lock_guard<std::mutex> lock(CabiHarness::mu);
+                for (const auto& [id, bytes] : CabiHarness::published_events) {
+                    if (id != "chat_ui.error_event") continue;
+                    auto ev = ::logos::sdk::decode<::chat_ui::Error_event>(bytes);
+                    CHECK(ev.has_value());
+                    if (ev->message.starts_with("Could not reach the chat module: ")) reported = true;
+                }
+            }
+            if (!reported) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(reported);
+    }
+
+    // The marked texts to show, dispatched: a batch out of bounds fails, a seq not held is left out.
+    {
+        ::chat_ui::Get_message_texts_to_show_request req;
+        req.conversation_id = "c-x";
+        auto enc = ::logos::sdk::encode(req);
+        CHECK(enc.has_value());
+        std::uint8_t* out_ptr = nullptr;
+        std::size_t out_len = 0;
+        CHECK(fn_dispatch(inst, "get_message_texts_to_show", enc->data(), enc->size(), &out_ptr, &out_len).code ==
+              LOGOS_OK);
+        auto dec = ::logos::sdk::decode<::chat_ui::Get_message_texts_to_show_response>(std::span(out_ptr, out_len),
+                                                                                       true);
+        CHECK(dec.has_value());
+        CHECK(get_failure(*dec).code == "invalid-argument");
+        fn_free(inst, out_ptr);
+
+        req.seqs = {1u};
+        enc = ::logos::sdk::encode(req);
+        CHECK(enc.has_value());
+        CHECK(fn_dispatch(inst, "get_message_texts_to_show", enc->data(), enc->size(), &out_ptr, &out_len).code ==
+              LOGOS_OK);
+        dec = ::logos::sdk::decode<::chat_ui::Get_message_texts_to_show_response>(std::span(out_ptr, out_len), true);
+        CHECK(dec.has_value());
+        with_ok(*dec, [](const auto& ok) { CHECK(ok.texts.empty()); });
+        fn_free(inst, out_ptr);
+    }
+    {
+        ::chat_ui::Get_conversation_texts_to_show_request req;
+        req.conversation_ids = {"c-x"};
+        auto enc = ::logos::sdk::encode(req);
+        CHECK(enc.has_value());
+        std::uint8_t* out_ptr = nullptr;
+        std::size_t out_len = 0;
+        CHECK(fn_dispatch(inst, "get_conversation_texts_to_show", enc->data(), enc->size(), &out_ptr, &out_len)
+                  .code == LOGOS_OK);
+        auto dec = ::logos::sdk::decode<::chat_ui::Get_conversation_texts_to_show_response>(
+            std::span(out_ptr, out_len), true);
+        CHECK(dec.has_value());
+        with_ok(*dec, [](const auto& ok) { CHECK(ok.conversations.empty()); });
         fn_free(inst, out_ptr);
     }
 
@@ -848,11 +1386,21 @@ void test_c_abi_dlopen_contract(const char* lib_path) {
         auto dec = ::logos::sdk::decode<::chat_ui::Set_debug_data_shown_response>(std::span(out_ptr, out_len));
         CHECK(dec.has_value() && dec->shown);
         fn_free(inst, out_ptr);
-        CHECK(!CabiHarness::published_events.empty());
-        CHECK(CabiHarness::published_events.back().first == "chat_ui.view_state_changed_event");
+        bool published = false;
+        std::lock_guard<std::mutex> lock(CabiHarness::mu);
+        for (const auto& [id, bytes] : CabiHarness::published_events) {
+            if (id != "chat_ui.view_state_changed_event") continue;
+            auto ev = ::logos::sdk::decode<::chat_ui::View_state_changed_event>(bytes);
+            CHECK(ev.has_value());
+            if (ev->debug_data_shown == std::optional<bool>(true)) published = true;
+        }
+        CHECK(published);
     }
 
+    // `_destroy` does not wait out the start's back-off.
+    const auto t1 = std::chrono::steady_clock::now();
     fn_destroy(inst);
+    CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::seconds(2));
     dlclose(handle);
 }
 
@@ -860,11 +1408,12 @@ void test_c_abi_dlopen_contract(const char* lib_path) {
 
 int main(int argc, char** argv) {
     test_identity_time_namebook_errorlog();
-    test_engine_lifecycle_models_and_events();
+    test_engine_start_lists_and_texts();
+    test_engine_start_without_chat_module();
     test_chat_module_contract_root_nonzero();
     if (argc >= 2) {
         test_c_abi_dlopen_contract(argv[1]);
     }
-    std::cout << "CHAT_UI_BACKEND_TESTS_OK (" << g_checks << " checks passed)\n";
+    std::cout << "CHAT_UI_BACKEND_TESTS_OK (" << g_checks.load() << " checks passed)\n";
     return 0;
 }

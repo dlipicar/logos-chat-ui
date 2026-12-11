@@ -2,8 +2,9 @@
 //
 // Exposes reactive view state (`get_view_state` + `view_state_changed_event`),
 // three `CborListSource` reactive list models (`conversations`, `messages`, `members`),
+// the marked texts to show (`get_message_texts_to_show`, `get_conversation_texts_to_show`),
 // all Logos Chat UI actions, and one-shot events (`send_failed_event`, `error_event`,
-// `my_account_name_saved_event`) backed by `chat_module` v1 over Logos Core routes.
+// `my_account_name_saved_event`) backed by `chat_module` over Logos Core routes.
 
 #include "chat_ui_backend.hpp"
 #include "chat_ui_engine.hpp"
@@ -23,11 +24,18 @@ using ::logos::module::ChatUiBackendBase;
 
 class ChatUiBackendModule final : public ChatUiBackendBase {
 public:
+    // [G1035] The backend starts in its own `_init`: the engine follows chat_module from its worker,
+    // so `_init` waits on nothing.
     explicit ChatUiBackendModule(const Services& svc)
         : client_(std::make_shared<LogosChatClient>(svc)),
-          engine_(client_, make_callbacks(svc)) {}
+          engine_(client_, make_callbacks(svc)) {
+        engine_.start();
+    }
 
+    // A call in flight gives up first, so the worker that waits on it can be joined. The engine's
+    // shutdown drops the lists and wipes their texts [G1035; Fable A4].
     void destroy() noexcept override {
+        if (client_) client_->cancel_calls();
         engine_.shutdown();
         if (client_) client_->close();
     }
@@ -52,9 +60,16 @@ public:
         return engine_.members_snapshot(req);
     }
 
-    Result<::chat_ui::Init_chat_response> init_chat(
-        Invocation&, const ::chat_ui::Init_chat_request& req) override {
-        return engine_.init_chat(req);
+    // Marked responses [G1035]: the SDK wipes them once encoded. Their texts sit in vectors, which
+    // move by handing over their buffers, so no copy is left on the way.
+    Result<::chat_ui::Get_message_texts_to_show_response> get_message_texts_to_show(
+        Invocation&, const ::chat_ui::Get_message_texts_to_show_request& req) override {
+        return engine_.get_message_texts_to_show(req);
+    }
+
+    Result<::chat_ui::Get_conversation_texts_to_show_response> get_conversation_texts_to_show(
+        Invocation&, const ::chat_ui::Get_conversation_texts_to_show_request& req) override {
+        return engine_.get_conversation_texts_to_show(req);
     }
 
     Result<::chat_ui::Create_conversation_response> create_conversation(
@@ -62,9 +77,10 @@ public:
         return engine_.create_conversation(req);
     }
 
-    Result<::chat_ui::Create_group_conversation_response> create_group_conversation(
-        Invocation&, const ::chat_ui::Create_group_conversation_request& req) override {
-        return engine_.create_group_conversation(req);
+    // Marked requests [G1035]: the SDK wipes `req` once the handler returns.
+    Result<::chat_ui::Create_group_conversation_as_typed_response> create_group_conversation_as_typed(
+        Invocation&, const ::chat_ui::Create_group_conversation_as_typed_request& req) override {
+        return engine_.create_group_conversation_as_typed(req);
     }
 
     Result<::chat_ui::Add_group_members_response> add_group_members(
@@ -72,9 +88,9 @@ public:
         return engine_.add_group_members(req);
     }
 
-    Result<::chat_ui::Send_message_response> send_message(
-        Invocation&, const ::chat_ui::Send_message_request& req) override {
-        return engine_.send_message(req);
+    Result<::chat_ui::Send_message_as_typed_response> send_message_as_typed(
+        Invocation&, const ::chat_ui::Send_message_as_typed_request& req) override {
+        return engine_.send_message_as_typed(req);
     }
 
     Result<::chat_ui::Select_conversation_response> select_conversation(
@@ -107,9 +123,9 @@ public:
         return engine_.set_debug_data_shown(req);
     }
 
-    Result<::chat_ui::Set_conversation_nickname_response> set_conversation_nickname(
-        Invocation&, const ::chat_ui::Set_conversation_nickname_request& req) override {
-        return engine_.set_conversation_nickname(req);
+    Result<::chat_ui::Set_conversation_nickname_as_typed_response> set_conversation_nickname_as_typed(
+        Invocation&, const ::chat_ui::Set_conversation_nickname_as_typed_request& req) override {
+        return engine_.set_conversation_nickname_as_typed(req);
     }
 
     Result<::chat_ui::Delete_conversation_response> delete_conversation(

@@ -1,14 +1,43 @@
 ; -- metadata --
 _module = "chat_module"
 
-; chat_module v1: end-to-end encrypted chat over delivery_module on logos-core-nim.
+; chat_module: end-to-end encrypted chat over delivery_module on logos-core-nim.
 ; Wraps logos-generic-chat (libchat) as a native logos-sdk-rust cdylib running in
 ; its own logos-module-host process (placement: "process").
+;
+; Lifecycle [IMPL; G537's pattern; RUNTIME l.3738-3739]: there are no lifecycle
+; methods. _init reads the configuration, opens chat.db and the account, starts
+; libchat and asks for a delivery_module route without waiting for it; status
+; and delivery_state_changed_event say when delivery is online. A configuration
+; that does not check, or a chat.db or account that does not open, fails _init.
+; _init waits on nothing outside the machine [G1035; Fable C5]: not on the
+; contact registry and not on delivery_module, so the module starts offline and
+; a slow network does not fail the start. What needs the contact registry (the
+; account's log, the installation's endorsement, and so libchat's client) is
+; done after _init returns, and retried until it is done; until then a method
+; that needs libchat answers account-error.
+; _destroy stops the delivery bridge and libchat, as chat.shutdown did. There is
+; no preparation method: a message is committed to chat.db when it is recorded.
+;
+; Text a person wrote for a conversation (a message's content, a group's name or
+; description, a conversation's nickname) is in marked payloads only [SPEC
+; INTERFACE §1.2.1, §1.4.1], never in an event [G986]. An event names a message
+; by its seq; the reader asks get_message, which the Capability Authority grants
+; per method.
+;
+; The two uses of the marked text this contract defines [SPEC INTERFACE §1.4.1,
+; subsequent use; G1035; Fable C2]:
+; - a sent or received message's content, and a group's name and description,
+;   are kept in chat.db;
+; - The marked responses are for showing to the person. A caller keeps them in
+;   memory only, for as long as it has them to show. It passes them on only in a
+;   marked payload of a contract that says the same. It writes them to no file,
+;   log or unmarked payload.
+_sensitive = ["chat.create_group_conversation_request", "chat.get_message_response", "chat.get_messages_response", "chat.list_conversations_response", "chat.send_message_request", "chat.set_conversation_nickname_request"]
 
 ; -- common types --
 
 chat.failure_code =
-  "not-initialised" /
   "not-found" /
   "history-only" /
   "invalid-argument" /
@@ -28,6 +57,8 @@ chat.delivery_state =
   "error" /
   "stopped"
 
+; preview, name and description are text a person wrote: this type is in
+; marked responses only.
 chat.conversation = {
   convo_id: tstr .size (1..256),
   ? nickname: tstr .size (0..256),
@@ -42,7 +73,13 @@ chat.conversation = {
   history_only: bool,
 }
 
+; seq: the message's id in this module's chat.db, given when the message is
+; recorded and never reused (the store's AUTOINCREMENT key), sent or received.
+; message_id: the protocol's id, which only a sent message has; it is derived
+; from the content, so it too is in marked responses only.
+; content is text a person wrote: this type is in marked responses only.
 chat.message = {
+  seq: uint64,
   from_self: bool,
   content: tstr .size (0..65536),
   timestamp_ms: uint64,
@@ -56,22 +93,7 @@ chat.group_member = {
   pending: bool,
 }
 
-; -- lifecycle --
-
-chat.init_request = {
-  ? delivery_preset: tstr .size (0..128),
-  ? log_level: tstr .size (0..32),
-}
-
-chat.init_response =
-  {} /
-  { failure: chat.failure }
-
-chat.shutdown_request = {}
-
-chat.shutdown_response =
-  {} /
-  { failure: chat.failure }
+; -- module --
 
 chat.get_log_path_request = {}
 
@@ -101,6 +123,8 @@ chat.get_display_name_response = {
   display_name: tstr .size (0..256),
 }
 
+; A display name is published with the account (the contact registry), so it
+; is not marked.
 chat.set_display_name_request = {
   display_name: tstr .size (0..256),
 }
@@ -109,7 +133,7 @@ chat.set_display_name_response =
   {} /
   { failure: chat.failure }
 
-; -- conversations & messages --
+; -- conversations --
 
 chat.create_conversation_request = {
   peer_address: tstr .size (1..256),
@@ -119,6 +143,7 @@ chat.create_conversation_response =
   { convo_id: tstr .size (1..256) } /
   { failure: chat.failure }
 
+; Marked: name and desc go to the group's members with the conversation.
 chat.create_group_conversation_request = {
   name: tstr .size (0..256),
   desc: tstr .size (0..1024),
@@ -137,19 +162,21 @@ chat.add_group_members_response =
   {} /
   { failure: chat.failure }
 
-chat.list_conversations_request = {}
-
-chat.list_conversations_response = {
-  conversations: [* chat.conversation],
+; Marked. [G1035; Fable C1] A page of conversations, in an order chat.db keeps
+; for them (a conversation keeps its place while it exists): the first when
+; after is absent, else those past the place after names. limit is 1 to 256
+; (default 64; anything else is invalid-argument). A page is also bounded by
+; bytes: the module stops adding conversations when the encoded page would pass
+; 8 MiB, and one conversation always fits. next: the cursor to pass as after for
+; the following page, present only when more conversations follow.
+chat.list_conversations_request = {
+  ? after: uint64,
+  ? limit: uint16,
 }
 
-chat.get_messages_request = {
-  convo_id: tstr .size (1..256),
-}
-
-chat.get_messages_response = {
-  messages: [* chat.message],
-}
+chat.list_conversations_response =
+  { conversations: [* chat.conversation], ? next: uint64 } /
+  { failure: chat.failure }
 
 chat.list_group_members_request = {
   convo_id: tstr .size (1..256),
@@ -159,6 +186,8 @@ chat.list_group_members_response = {
   members: [* chat.group_member],
 }
 
+; The conversation's own report (its epoch, epoch fingerprint and members). It
+; holds no message text, so it is not marked.
 chat.get_debug_data_request = {
   convo_id: tstr .size (1..256),
 }
@@ -167,15 +196,8 @@ chat.get_debug_data_response =
   { json: tstr .size (0..262144) } /
   { failure: chat.failure }
 
-chat.send_message_request = {
-  convo_id: tstr .size (1..256),
-  content: tstr .size (1..65536),
-}
-
-chat.send_message_response =
-  {} /
-  { failure: chat.failure }
-
+; Marked [Fable C3]: a nickname is a person's private label for someone. It
+; leaves in list_conversations_response, which is marked too.
 chat.set_conversation_nickname_request = {
   convo_id: tstr .size (1..256),
   nickname: tstr .size (0..256),
@@ -193,6 +215,47 @@ chat.delete_conversation_response =
   {} /
   { failure: chat.failure }
 
+; -- messages --
+
+; Marked. The answer is the message's seq, which the matching
+; message_sent_event and message_delivered_event name. The answer and
+; message_sent_event can reach a caller in either order.
+chat.send_message_request = {
+  convo_id: tstr .size (1..256),
+  content: tstr .size (1..65536),
+}
+
+chat.send_message_response =
+  { seq: uint64 } /
+  { failure: chat.failure }
+
+; Marked. One message, by the seq an event named: not-found when the
+; conversation does not hold it.
+chat.get_message_request = {
+  convo_id: tstr .size (1..256),
+  seq: uint64,
+}
+
+chat.get_message_response =
+  { message: chat.message } /
+  { failure: chat.failure }
+
+; Marked. [IMPL; G1035; Fable C1] A page of a conversation's messages, oldest
+; first: the newest when before is absent, else those whose seq is below it.
+; limit is 1 to 256 (default 64; anything else is invalid-argument). A page is
+; also bounded by bytes: the module stops adding messages when the encoded page
+; would pass 8 MiB, and one message always fits. older: the conversation holds
+; messages before this page.
+chat.get_messages_request = {
+  convo_id: tstr .size (1..256),
+  ? before: uint64,
+  ? limit: uint16,
+}
+
+chat.get_messages_response =
+  { messages: [* chat.message], older: bool } /
+  { failure: chat.failure }
+
 ; -- status --
 
 chat.status_request = {}
@@ -201,37 +264,40 @@ chat.status_response = {
   total_conversations: uint64,
   delivery_state: chat.delivery_state,
   detail: tstr .size (0..1024),
-  delivery_adopted: bool,
 }
 
 ; -- events --
+;
+; No event carries text a person wrote [G986], or the protocol's message_id:
+; libchat derives that from the content (blake2b over the channel, sender,
+; lamport clock and content), so it would let a reader confirm a guessed text
+; [SPEC INTERFACE §1.4.1, value-derived identifiers]. A message's events are
+; published after chat.db holds it, and name it by its seq.
 
 chat.message_received_event = {
   convo_id: tstr .size (1..256),
-  content: tstr .size (0..65536),
+  seq: uint64,
   timestamp_ms: uint64,
   sender: tstr .size (0..256),
 }
 
 chat.message_sent_event = {
   convo_id: tstr .size (1..256),
-  content: tstr .size (0..65536),
+  seq: uint64,
   timestamp_ms: uint64,
-  message_id: tstr .size (0..256),
 }
 
 chat.message_delivered_event = {
   convo_id: tstr .size (1..256),
-  message_id: tstr .size (1..256),
+  seq: uint64,
 }
 
+; A group's name and description are read with list_conversations.
 chat.conversation_created_event = {
   convo_id: tstr .size (1..256),
   is_outgoing: bool,
   peer_label: tstr .size (0..256),
   kind: tstr .size (1..32),
-  name: tstr .size (0..256),
-  desc: tstr .size (0..1024),
 }
 
 chat.conversation_updated_event = {
@@ -246,10 +312,11 @@ chat.conversation_deleted_event = {
   convo_id: tstr .size (1..256),
 }
 
+; Not guaranteed while the module stops (RUNTIME l.1161-1162): a reader learns
+; the stop from its route's end.
 chat.delivery_state_changed_event = {
   delivery_state: chat.delivery_state,
   detail: tstr .size (0..1024),
-  delivery_adopted: bool,
 }
 
 chat.display_name_changed_event = {

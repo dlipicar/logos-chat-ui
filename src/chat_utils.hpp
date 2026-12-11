@@ -14,6 +14,10 @@ namespace chat_ui_backend {
 // newlines and tabs) into single spaces, matching Qt's QString::simplified().
 std::string simplify_whitespace(std::string_view input);
 
+// The same, written into `out` (emptied first), so a caller that must wipe the result holds the
+// one copy there is [G1035; Fable A4].
+void simplify_whitespace_into(std::string_view input, std::string& out);
+
 // Returns up to `max_chars` UTF-8 code points from `input`.
 std::string utf8_left(std::string_view input, std::size_t max_chars);
 
