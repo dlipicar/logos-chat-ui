@@ -332,32 +332,55 @@
             echo "PASSED chat-ui-qml-lint" | tee -a "$out/report.txt"
           '';
 
-          # [G1035; §5 item 7] The store's QML tests under Logos.Testing: a FakeBackend built from
-          # chat_ui_backend's description, no daemon and no lgx package. W2's check reads every method
-          # of the contract from contract_methods.js, generated here from the CDDL.
-          qmlTests = pkgs.runCommand "chat-ui-qml-tests" { nativeBuildInputs = [ qtDeclarative ]; } ''
-            set -euo pipefail
-            mkdir -p $out work/src work/tests
-            cp -R ${./src/qml} work/src/qml
-            cp -R ${./tests/view} work/tests/view
-            chmod -R u+w work
-            cp ${chatUiDescribed}/chat_ui_backend.lcnbd work/tests/view/
-            methods=$(grep -oE '^chat_ui\.[a-z_]+_(request|response)' ${./contracts/chat_ui_backend.cddl} \
-              | sed -E 's/^chat_ui\.//; s/_(request|response)$//' | sort -u | sed 's/.*/"&"/' | paste -sd, -)
-            test -n "$methods"
-            {
-              echo '.pragma library'
-              echo '// Generated from contracts/chat_ui_backend.cddl: each method by its wire name.'
-              echo "var methods = [$methods];"
-            } > work/tests/view/contract_methods.js
-            export QT_QPA_PLATFORM=offscreen
-            export QML_IMPORT_PATH=${qtDeclarative}/lib/qt-6/qml
-            export QT_PLUGIN_PATH=${pkgs.qt6.qtbase}/lib/qt-6/plugins
-            export HOME=$TMPDIR
-            qmltestrunner -platform offscreen -import ${viewRuntime}/lib/qt-6/qml -input work/tests/view 2>&1 \
-              | tee "$out/report.txt"
-            grep -Eq '^Totals: [0-9]+ passed, 0 failed' "$out/report.txt"
-            grep -q 'W2Control::test_theCheckCatchesALeak' "$out/report.txt"
+          # [G1035; §5 item 7] The QML tests under Logos.Testing, a check per directory: a FakeBackend
+          # built from chat_ui_backend's description, no daemon and no lgx package, the views on the
+          # design system's QML source. The Controls style is Basic, the one Basecamp's view host sets
+          # [IMPL]. W2's checks read every method of the contract from contract_methods.js, generated
+          # here from the CDDL. Every test function a test file declares must have passed, so none is
+          # lost unnoticed; `extra` adds what a directory's report must also show.
+          qmlTestRun =
+            name: dir: extra:
+            pkgs.runCommand "chat-ui-${name}" { nativeBuildInputs = [ qtDeclarative ]; } ''
+              set -euo pipefail
+              mkdir -p $out work/src work/tests
+              cp -R ${./src/qml} work/src/qml
+              cp -R ${./tests/view} work/tests/view
+              ${lib.optionalString (dir != "view") "cp -R ${./tests + "/${dir}"} work/tests/${dir}"}
+              chmod -R u+w work
+              cp ${chatUiDescribed}/chat_ui_backend.lcnbd work/tests/view/
+              methods=$(grep -oE '^chat_ui\.[a-z_]+_(request|response)' ${./contracts/chat_ui_backend.cddl} \
+                | sed -E 's/^chat_ui\.//; s/_(request|response)$//' | sort -u | sed 's/.*/"&"/' | paste -sd, -)
+              test -n "$methods"
+              {
+                echo '.pragma library'
+                echo '// Generated from contracts/chat_ui_backend.cddl: each method by its wire name.'
+                echo "var methods = [$methods];"
+              } > work/tests/view/contract_methods.js
+              export QT_QPA_PLATFORM=offscreen
+              export QT_QUICK_CONTROLS_STYLE=Basic
+              export QML_IMPORT_PATH=${qtDeclarative}/lib/qt-6/qml
+              export QT_PLUGIN_PATH=${pkgs.qt6.qtbase}/lib/qt-6/plugins
+              export HOME=$TMPDIR
+              qmltestrunner -platform offscreen -import ${viewRuntime}/lib/qt-6/qml -import ${designSystemQml} \
+                -input work/tests/${dir} 2>&1 | tee "$out/report.txt"
+              grep -Eq '^Totals: [0-9]+ passed, 0 failed' "$out/report.txt"
+              for f in work/tests/${dir}/tst_*.qml; do
+                for t in $(grep -oE 'function test_[A-Za-z0-9_]+' "$f" | sed 's/^function //' | grep -v '_data$' || true); do
+                  if ! grep -Eq "^PASS +: qmltestrunner::[^:]+::$t\(" "$out/report.txt"; then
+                    echo "${name}: $t, in $f, did not pass" >&2
+                    exit 1
+                  fi
+                done
+              done
+              ${extra}
+              grep '^Totals:' "$out/report.txt" | sed 's/^/${name}: /' > "$out/summary.txt"
+            '';
+
+          # The store's tests, W2's two halves with their controls, and the views when a send is
+          # never answered.
+          qmlTests = qmlTestRun "qml-tests" "view" ''
+            grep -q '^PASS .*W2Control::test_theCheckCatchesALeak()' "$out/report.txt"
+            grep -q '^PASS .*ViewsControl::test_theCheckCatchesALeakingView()' "$out/report.txt"
           '';
 
           lgxVerifyCheck = pkgs.runCommand "chat-ui-lgx-verify-check" { } ''

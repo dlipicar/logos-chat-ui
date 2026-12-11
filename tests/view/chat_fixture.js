@@ -249,3 +249,119 @@ function driveW2(test, fake, store, word) {
     test.tryVerify(() => fake.callCount("deleteConversation") === 1 && fake.callCount("setConversationNicknameAsTyped") === 1 && fake.callCount("createGroupConversationAsTyped") === 1 && fake.callCount("setDebugDataShown") === 2);
     return shown;
 }
+
+// The items a list view holds now, in row order.
+function delegates(list) {
+    const out = [];
+    for (let i = 0; i < list.count; ++i) {
+        const d = list.itemAtIndex(i);
+        if (d)
+            out.push(d);
+    }
+    return out;
+}
+
+// [G1035; Fable W2] The views' half of W2: `main` (Main.qml) under the fake, with both `_to_show`
+// methods answering texts holding `word`. Reads what the list, the thread and the header show, opens
+// the other conversation by a click on its row, and sends from the composer: a failed send keeps the
+// text, a sent one clears it. Returns what the views showed.
+function driveViews(test, fake, main, word) {
+    fake.answer("getConversationTextsToShow", {
+        conversations: [
+            {
+                conversationId: "c1",
+                displayName: "Club " + word,
+                description: "About " + word,
+                preview: "Last " + word
+            },
+            {
+                conversationId: "c2",
+                preview: "Hi " + word
+            }
+        ]
+    });
+    fake.answer("getMessageTextsToShow", {
+        texts: [
+            {
+                seq: "1",
+                content: "First " + word
+            },
+            {
+                seq: "2",
+                content: "Second " + word
+            }
+        ]
+    });
+    fake.setState({
+        currentConversationId: "c1",
+        loadedConversationId: "c1",
+        currentIsGroup: true,
+        numMembers: 2
+    });
+    fake.setRows("conversations", [conversation("c1", {
+                isGroup: true
+            }), conversation("c2", {
+                peerName: "Alice",
+                peerLabel: "0xa1"
+            })]);
+    fake.setRows("messages", [message(1), message(2, {
+                isMe: true
+            })]);
+    fake.setRows("members", [member("0xme", {
+                isSelf: true
+            }), member("0xa1")]);
+
+    const convList = test.findChild(main, "conversationList");
+    const thread = test.findChild(main, "threadList");
+    const composer = test.findChild(main, "composer");
+    const title = test.findChild(main, "threadTitle");
+    const description = test.findChild(main, "threadDescription");
+    test.verify(convList && thread && composer && title && description, "the views' items");
+
+    // The list, the thread and the header.
+    test.tryVerify(() => delegates(convList).length === 2 && delegates(convList).map(d => d.title).sort().join("|") === ["Alice", "Club " + word].sort().join("|"));
+    test.tryVerify(() => delegates(convList).every(d => d.preview.indexOf(word) >= 0));
+    test.tryVerify(() => delegates(thread).length === 2 && delegates(thread).every(d => d.content.indexOf(word) >= 0));
+    test.tryCompare(title, "text", "Club " + word);
+    test.tryCompare(description, "text", "About " + word);
+    const shown = delegates(convList).map(d => d.preview).concat(delegates(thread).map(d => d.content), [title.text, description.text]);
+
+    // c2 opened by a click on its row: the header follows before the backend does.
+    const row2 = delegates(convList).find(d => d.conversationId === "c2");
+    test.mouseClick(row2);
+    test.tryCompare(title, "text", "Alice");
+    test.tryVerify(() => fake.callCount("selectConversation") >= 1);
+    test.compare(fake.calls("selectConversation").slice(-1)[0].conversationId, "c2");
+    fake.setState({
+        currentConversationId: "c2",
+        loadedConversationId: "c2",
+        currentIsGroup: false,
+        currentPeerName: "Alice",
+        currentPeerLabel: "0xa1"
+    });
+    test.tryCompare(title, "text", "Alice");
+    test.tryVerify(() => delegates(thread).length === 2 && delegates(thread).every(d => d.content.indexOf(word) >= 0));
+
+    // The composer: what the person types may quote a shown text, and goes as typed. A failed send
+    // keeps it; a sent one clears it.
+    const sendButton = test.findChild(main, "sendButton");
+    const sendsBefore = fake.callCount("sendMessageAsTyped");
+    composer.text = "Quote: " + shown[2];
+    fake.hold("sendMessageAsTyped");
+    fake.fail("sendMessageAsTyped", {
+        code: "send-failed"
+    });
+    test.mouseClick(sendButton);
+    test.tryVerify(() => fake.callCount("sendMessageAsTyped") === sendsBefore + 1);
+    test.verify(composer.sending, "read-only while the send waits");
+    fake.release("sendMessageAsTyped");
+    test.tryVerify(() => !composer.sending);
+    test.compare(composer.text, "Quote: " + shown[2]);
+    fake.answerOnce("sendMessageAsTyped", {
+        sent: true
+    });
+    test.mouseClick(sendButton);
+    test.tryCompare(composer, "text", "");
+    test.compare(fake.calls("sendMessageAsTyped").slice(-1)[0].content, "Quote: " + shown[2]);
+    return shown;
+}

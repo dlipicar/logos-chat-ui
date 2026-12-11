@@ -66,6 +66,7 @@ Rectangle {
 
     ChatStore {
         id: store
+        objectName: "chatStore"
         debugDataShown: root.devtoolsOpen && devToolsPanel.conversationTab
     }
 
