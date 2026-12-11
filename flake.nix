@@ -19,6 +19,23 @@
       url = "github:logos-co/logos-view-module-runtime/logos-core-nim";
       flake = false;
     };
+    # [G1035; Fable's design-system input decision D1-D5] Logos.Theme, Logos.Controls and Logos.Icons
+    # as QML source, for the checks only: T2 over the views, and the QML tests that load them. No
+    # package derivation names it, so it changes nothing that ships.
+    #
+    # The checks run the views on this QML source with no C++, so only the Dark theme exists, and
+    # ThemeRegistry and ItemSizing do not; Basecamp runs the compiled modules, with both. The known
+    # spot: DevToolsPanel.qml uses LogosTabBar, whose sizing calls ItemSizing when its tabs are
+    # crowded (LogosTabBar.qml l.150), and from source that call throws; the tests keep the tab bar
+    # wide enough.
+    #
+    # Re-pinned together with logos-view-module-runtime, to the revs of the Basecamp chat-ui is
+    # tested with (D5). Nothing checks that; a stale pin cannot change what ships, only what the lint
+    # and the tests judge against.
+    logos-design-system = {
+      url = "github:logos-co/logos-design-system/3f21d345bf717a2cd6dd8fc13b2a606e599dbb7a";
+      flake = false;
+    };
     logos-module-builder = {
       url = "github:logos-co/logos-module-builder/logos-core-nim";
       inputs.logos-sdk-cpp.follows = "logos-sdk-cpp";
@@ -39,6 +56,7 @@
       logos-core-nim,
       logos-view-module,
       logos-view-module-runtime,
+      logos-design-system,
       logos-module-builder,
     }:
     let

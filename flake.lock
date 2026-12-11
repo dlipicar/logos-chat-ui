@@ -94,6 +94,23 @@
         "type": "github"
       }
     },
+    "logos-design-system": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796379169,
+        "narHash": "sha256-ZJhc5vhIyrn9D+5sztrVQE5Rt6tvTpdRlZTVUyAJlHo=",
+        "owner": "logos-co",
+        "repo": "logos-design-system",
+        "rev": "3f21d345bf717a2cd6dd8fc13b2a606e599dbb7a",
+        "type": "github"
+      },
+      "original": {
+        "owner": "logos-co",
+        "repo": "logos-design-system",
+        "rev": "3f21d345bf717a2cd6dd8fc13b2a606e599dbb7a",
+        "type": "github"
+      }
+    },
     "logos-lidl": {
       "inputs": {
         "logos-nix": [
@@ -2369,6 +2386,7 @@
     "root": {
       "inputs": {
         "logos-core-nim": "logos-core-nim",
+        "logos-design-system": "logos-design-system",
         "logos-module-builder": "logos-module-builder",
         "logos-sdk-common": "logos-sdk-common",
         "logos-sdk-cpp": "logos-sdk-cpp",
