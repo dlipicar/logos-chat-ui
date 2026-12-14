@@ -1590,11 +1590,11 @@
     "logos-view-module-runtime_2": {
       "flake": false,
       "locked": {
-        "lastModified": 1796677195,
-        "narHash": "sha256-q312TiYiTP8ZTU3X5G4s0+moKafMIXulgPXKrKBVf/U=",
+        "lastModified": 1797278599,
+        "narHash": "sha256-q8rdC5/je2mhzJwfMP9aDWGxI95ChprCBTpsMbyF3kA=",
         "owner": "logos-co",
         "repo": "logos-view-module-runtime",
-        "rev": "150c0f227574f1112a3e1fb2ade1762b24058f8a",
+        "rev": "e2500f58caf40e6d9ee5dfacafefba40e5fe0b75",
         "type": "github"
       },
       "original": {
