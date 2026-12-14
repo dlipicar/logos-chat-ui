@@ -65,7 +65,7 @@ private:
 
     template <class CoreResp, class PrepareFn>
     ::logos::sdk::Result<CoreResp> invoke_route(PrepareFn&& prepare_fn, std::uint64_t timeout_ms,
-                                                bool marked = false);
+                                                bool marked = false, bool retry_after_answer = true);
 
     ::logos::sdk::RouteSet route_set_;
     std::vector<std::uint8_t> schema_cbor_;

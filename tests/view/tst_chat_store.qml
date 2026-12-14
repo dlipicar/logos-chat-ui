@@ -314,8 +314,13 @@ TestCase {
         compare(gaveUp.signalArguments[0][0], "n1");
         compare(store.drafts.draft("n1"), "anyone there?");
 
+        // [Fable G1035 S2] After a give-up the draft is marked unconfirmed until it changes or a
+        // send succeeds.
+        verify(store.drafts.unconfirmed("n1"));
+
         // Sent again, and still held: the late answer to the first send says it went, and the second
-        // fails. Only the second counts, so the draft stays.
+        // fails. A `{sent: true}` counts whenever it comes, so the draft clears and unconfirmed
+        // clears too; the second send's failure only ends its wait [Fable G1035 S1, S2].
         verify(store.drafts.submit("n1"));
         tryVerify(() => fake.callCount("sendMessageAsTyped") === before + 2);
         fake.answerOnce("sendMessageAsTyped", {
@@ -327,9 +332,21 @@ TestCase {
         fake.release("sendMessageAsTyped");
         tryVerify(() => !store.drafts.sending("n1"));
         wait(50);
-        compare(store.drafts.draft("n1"), "anyone there?");
-        compare(draftCleared.count, 0);
+        compare(store.drafts.draft("n1"), "");
+        compare(draftCleared.count, 1);
+        verify(!store.drafts.unconfirmed("n1"));
         compare(gaveUp.count, 1);
+
+        // Editing the draft clears the unconfirmed flag after a failed send [Fable G1035 S2].
+        store.drafts.setDraft("n1", "try again");
+        fake.fail("sendMessageAsTyped", {
+            code: "send-failed"
+        });
+        verify(store.drafts.submit("n1"));
+        tryVerify(() => !store.drafts.sending("n1"));
+        verify(store.drafts.unconfirmed("n1"));
+        store.drafts.setDraft("n1", "try again edited");
+        verify(!store.drafts.unconfirmed("n1"));
         store.drafts.answerTimeoutMs = bound;
     }
 

@@ -322,8 +322,14 @@ void LogosChatClient::invalidate_route(std::uint64_t route_id) noexcept {
 
 // `marked`: chat_module's contract marks the response [G1035]. The SDK erases its own copies; the
 // values this call moves on its way out are the module's to erase (MODULE-KIT.md §5).
+// `retry_after_answer`: whether a stale-route answer may open a fresh route and submit again.
+// Non-idempotent calls (`send_message`, `create_conversation`, `create_group_conversation`,
+// `add_group_members`) pass false so a synthetic `TRANSPORT_ERROR` after the request left the
+// process cannot execute the operation twice [TRANSPORT §6; Fable G1035 S3]. Failures in
+// `prepare` or `submit` still retry because nothing left the process.
 template <class CoreResp, class PrepareFn>
-Result<CoreResp> LogosChatClient::invoke_route(PrepareFn&& prepare_fn, std::uint64_t timeout_ms, bool marked) {
+Result<CoreResp> LogosChatClient::invoke_route(PrepareFn&& prepare_fn, std::uint64_t timeout_ms, bool marked,
+                                               bool retry_after_answer) {
     auto is_stale_route_err = [](ErrorCode c) {
         return c == ErrorCode::NotReady || c == ErrorCode::Transport || c == ErrorCode::NotAuthorised;
     };
@@ -394,7 +400,7 @@ Result<CoreResp> LogosChatClient::invoke_route(PrepareFn&& prepare_fn, std::uint
 
         if (!out && is_stale_route_err(out.error().code)) {
             invalidate_route(rid);
-            if (attempt == 0 && was_cached) continue;
+            if (retry_after_answer && attempt == 0 && was_cached) continue;
         }
         return out;
     }
@@ -465,7 +471,7 @@ ClientResult<std::string> LogosChatClient::create_conversation(const std::string
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_create_conversation(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
-        timeout_ms_);
+        timeout_ms_, false, false);
     return unwrap_choice_result<std::string>(std::move(r), [](const auto& ok) { return ok.convo_id; });
 }
 
@@ -480,7 +486,7 @@ ClientResult<std::string> LogosChatClient::create_group_conversation(const std::
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_create_group_conversation(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
-        timeout_ms_);
+        timeout_ms_, false, false);
     return unwrap_choice_result<std::string>(std::move(r), [](const auto& ok) { return ok.convo_id; });
 }
 
@@ -493,7 +499,7 @@ ClientResult<Unit> LogosChatClient::add_group_members(const std::string& convo_i
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_add_group_members(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
-        timeout_ms_);
+        timeout_ms_, false, false);
     return unwrap_choice_result<Unit>(std::move(r), [](const auto&) { return Unit{}; });
 }
 
@@ -624,7 +630,7 @@ ClientResult<std::uint64_t> LogosChatClient::send_message(const std::string& con
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_send_message(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
-        timeout_ms_);
+        timeout_ms_, false, false);
     return unwrap_choice_result<std::uint64_t>(std::move(r), [](const auto& ok) { return ok.seq; });
 }
 

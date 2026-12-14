@@ -3,8 +3,9 @@
 // - W2's views half [Fable W2]: both `_to_show` methods answer a planted word; the list, the thread
 //   and the header show it, a click opens a conversation, the composer sends; the word is in no call
 //   but an `_as_typed` one. tst_views_control is its control.
-// - The composer when sendMessageAsTyped never answers [IMPL]: read-only while it waits, editable
-//   again after the bound with the text still in it, and the late answer changes nothing.
+// - The composer when sendMessageAsTyped never answers [IMPL; Fable G1035 S1, S2]: read-only while
+//   it waits, editable again after the bound with the text and unconfirmed notice, and a late
+//   `{sent: true}` clears both.
 import QtQuick
 import QtTest
 import Logos.Testing 1.0
@@ -50,8 +51,10 @@ TestCase {
         const store = findChild(main, "chatStore");
         const composer = findChild(main, "composer");
         const sendButton = findChild(main, "sendButton");
-        verify(store && composer && sendButton);
+        const notice = findChild(main, "unconfirmedSendNotice");
+        verify(store && composer && sendButton && notice);
         tryVerify(() => !composer.sending && composer.text === "");
+        verify(!notice.visible);
         store.drafts.answerTimeoutMs = 300;
         composer.text = "anyone there?";
         fake.hold("sendMessageAsTyped");
@@ -62,14 +65,16 @@ TestCase {
         verify(!sendButton.enabled, "no second send while it waits");
         tryVerify(() => !composer.sending, 3000);
         compare(composer.text, "anyone there?");
+        verify(notice.visible, "unconfirmed notice shown after give-up");
         verify(sendButton.enabled, "it can be sent again");
-        // The late answer says it went: the composer keeps its text.
+        // The late answer says it went: a late `{sent: true}` clears the matching draft and notice
+        // [Fable G1035 S1, S2].
         fake.answerOnce("sendMessageAsTyped", {
             sent: true
         });
         fake.release("sendMessageAsTyped");
-        wait(100);
-        compare(composer.text, "anyone there?");
+        tryVerify(() => composer.text === "", 3000);
+        verify(!notice.visible);
         verify(!composer.sending);
     }
 }
