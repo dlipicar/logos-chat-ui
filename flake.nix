@@ -3,8 +3,10 @@
 
   inputs = {
     logos-sdk-common.url = "github:logos-co/logos-sdk-common/515dd92de549d66792483e4f335bb1c69dcc402e";
+    # [G1280, B2-C1] 7b55e84 provides `logos-cpp-gen schema` required by `mkLogosAppLgxPackage`
+    # to stage canonical `<view>/backend.schema.cbor` alongside `<view>/backend.lcnbd`.
     logos-sdk-cpp = {
-      url = "github:logos-co/logos-sdk-cpp/14e8f894f2b8e354d9ee4f2c10f64fb31593ee34";
+      url = "github:logos-co/logos-sdk-cpp/7b55e8460867f928dcba8763bdfc63502c25f1cc";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
     };
     # [G1035; IMPL] Core builds with its own locked logos-sdk-common (e701e580): its flake checks the
@@ -38,7 +40,7 @@
       flake = false;
     };
     logos-module-builder = {
-      url = "github:logos-co/logos-module-builder/logos-core-nim";
+      url = "github:logos-co/logos-module-builder/3675b41531c641433eb9d1bb4b40f22e900faccb";
       inputs.logos-sdk-cpp.follows = "logos-sdk-cpp";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
       inputs.logos-core-nim.follows = "logos-core-nim";
@@ -80,6 +82,7 @@
           lcnCommon = logos-sdk-common.packages.${system}.lcn-common;
           logosSdkCpp = logos-sdk-cpp.packages.${system}.logos-sdk-cpp;
           mkLogosUiLgxPackage = logos-module-builder.lib.mkLogosUiLgxPackageFor system;
+          mkLogosAppLgxPackage = logos-module-builder.lib.mkLogosAppLgxPackageFor system;
 
           lcnUiModelCddl = "${logos-view-module}/contracts/lcn_ui_model.cddl";
 
@@ -144,7 +147,7 @@
               test -s $out/chat_module_schema.hpp
             '';
 
-          # Canonical signed `.lgx` v1 package built via `mkLogosUiLgxPackage`
+          # Canonical signed `.lgx` v1 package built via legacy `mkLogosUiLgxPackage` (kept until Phase 6 [D32])
           chatUiLgx = mkLogosUiLgxPackage {
             packageName = "logos-chat-ui";
             version = "0.4.0";
@@ -165,6 +168,30 @@
               intent_actions = [ ];
               min_basecamp_version = "2.0.0";
             };
+            cmakeFlags = [
+              "-DLOGOS_CLIENTS_DIR=${clientHeaders}"
+            ];
+            devSign = true;
+            runConform = true;
+          };
+
+          # [G1280, G1281, B2-C1, G1035] Qt6-free multi-module `qt-host.presentation.1` `.lgx` package
+          # (`chat_ui_backend` + `chat_ui_view`), built via `mkLogosAppLgxPackage`.
+          # Chat's 5 `_sensitive` marked-text methods stay in-app per [G1035] (zero `consent_prompt` migration).
+          chatAppLgx = mkLogosAppLgxPackage {
+            packageName = "logos-chat-ui";
+            version = "0.4.0";
+            src = ./.;
+            moduleName = "chat_ui_backend";
+            libName = "chat_ui_backend";
+            contractFile = ./contracts/chat_ui_backend.cddl;
+            supportFiles = [ lcnUiModelCddl ];
+            viewModuleName = "chat_ui_view";
+            qmlDir = ./src/qml;
+            iconsDir = ./src/icons;
+            entry = "Main.qml";
+            title = "Chat";
+            icon = "messages-square.png";
             cmakeFlags = [
               "-DLOGOS_CLIENTS_DIR=${clientHeaders}"
             ];
@@ -251,23 +278,25 @@
 
           qtDeclarative = pkgs.qt6.qtdeclarative;
 
-          # [G1035; §7 T1] logos-qml-check over the app's QML and JS: no `logos` identifier, no old
-          # name, nothing the view host refuses; the test QML, the scenes and the components' tests
-          # with --tests. The control: a planted `logos.module(…)` in a copy is reported, and nothing
-          # else is.
-          qmlCheck = pkgs.runCommand "chat-ui-qml-check" { nativeBuildInputs = [ viewRuntime ]; } ''
+          # [G1035; §7 T1; G1281] `lcn-view-kit`'s `logos-qml-check` over the app's QML and JS:
+          # no `logos` identifier, no forbidden imports/types, no `Popup.Window`, nothing the view
+          # host refuses; the test QML, the scenes and the components' tests stay checked under
+          # `viewRuntime`'s `logos-qml-check --tests` (which allows relative `../../src/qml` test imports).
+          # The control: a planted `logos.module(…)` in a copy is reported by `lcn-view-kit`, and
+          # nothing else is.
+          qmlCheck = pkgs.runCommand "chat-ui-qml-check" { } ''
             set -euo pipefail
             mkdir -p $out
-            logos-qml-check ${./src/qml}
-            echo "src/qml: no findings" | tee "$out/report.txt"
+            ${chatAppLgx.lcnViewKit}/bin/logos-qml-check ${./src/qml}
+            echo "src/qml (lcn-view-kit): no findings" | tee "$out/report.txt"
             for d in ${./tests/view} ${./tests/scenes} ${./tests/qml}; do
-              logos-qml-check --tests "$d"
+              ${viewRuntime}/bin/logos-qml-check --tests "$d"
             done
             echo "tests/view, tests/scenes, tests/qml (--tests): no findings" | tee -a "$out/report.txt"
             cp -R ${./src/qml} control
             chmod -R u+w control
             printf '%s\n' 'import QtQuick' 'QtObject {' '    readonly property var backend: logos.module("chat_ui_backend")' '}' > control/Planted.qml
-            if logos-qml-check control > control.log 2>&1; then
+            if ${chatAppLgx.lcnViewKit}/bin/logos-qml-check control > control.log 2>&1; then
               echo "qml-check: the planted logos.module(…) was not reported" >&2
               exit 1
             fi
@@ -421,15 +450,71 @@
               echo "PASSED chat-ui-lgx-verify-check"
             } | tee "$out/report.txt"
           '';
+          # [G1280, B2-C1] Verify multi-module `qt-host.presentation.1` `.lgx` package (`chat_ui_backend` + `chat_ui_view`)
+          appLgxVerifyCheck = pkgs.runCommand "chat-ui-app-lgx-verify-check"
+            {
+              nativeBuildInputs = [
+                chatAppLgx.lcnViewKit
+                chatAppLgx.lcnViewStub
+                pkgs.b3sum
+              ];
+            }
+            ''
+              set -euo pipefail
+              mkdir -p $out
+              test -s "${chatAppLgx}/logos-chat-ui-0.4.0.lgx"
+              test -s "${chatAppLgx}/verify-report.txt"
+              test -s "${chatAppLgx}/conform-report.txt"
+              grep -q 'package: logos-chat-ui 0.4.0' "${chatAppLgx}/verify-report.txt"
+              grep -q 'module: chat_ui_backend' "${chatAppLgx}/verify-report.txt"
+              grep -q 'module: chat_ui_view' "${chatAppLgx}/verify-report.txt"
+              ! grep -q '^\[FAIL\]' "${chatAppLgx}/conform-report.txt"
+
+              vdir="$(find "${chatAppLgx}/staged/variants" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+              vid="$(basename "$vdir")"
+              case "$vid" in
+                linux-x86_64) stubPlat="linux-x86_64"; stubExt="so" ;;
+                linux-aarch64) stubPlat="linux-aarch64"; stubExt="so" ;;
+                darwin-aarch64) stubPlat="darwin-arm64"; stubExt="dylib" ;;
+                *) echo "unexpected variant id: $vid" >&2; exit 1 ;;
+              esac
+
+              # Verify untouched format-1 stub digest [STUB-FORMAT.md §6.1].
+              want="$(lcn-viewstub digest --format 1 --platform "$stubPlat" chat_ui_view)"
+              got="$(b3sum --no-names "$vdir/lib/libchat_ui_view.view.$stubExt")"
+              [ "$want" = "$got" ] || { echo "stub digest mismatch: $got != $want" >&2; exit 1; }
+
+              # Verify mandatory B2-C1 backend descriptor + schema response inside `chat_ui_view/`.
+              cmp "$vdir/chat_ui_view/backend.lcnbd" "${chatAppLgx.generated}/chat_ui_backend.lcnbd"
+              cmp "$vdir/chat_ui_view/backend.schema.cbor" "${chatAppLgx.generated}/chat_ui_backend.schema.cbor"
+              test -f "$vdir/chat_ui_view/Main.qml"
+              test -f "$vdir/chat_ui_view/messages-square.png"
+              test -f "$vdir/chat_ui_view/view.cbor"
+
+              # Re-verify staged view directory via `lcn-view-kit`'s `logos-qml-check --view-dir`.
+              logos-qml-check --view-dir "$vdir/chat_ui_view"
+
+              {
+                echo "variant: $vid"
+                echo "stub_digest: $got"
+                cat "${chatAppLgx}/verify-report.txt"
+                echo "---"
+                cat "${chatAppLgx}/conform-report.txt"
+                echo "PASSED chat-ui-app-lgx-verify-check"
+              } | tee "$out/report.txt"
+            '';
         in
         {
           packages = {
             logos-chat-ui = chatUiLgx;
+            ui-lgx = chatUiLgx;
+            app-lgx = chatAppLgx;
             default = chatUiLgx;
             inherit clientHeaders contractRoot viewTypes;
           };
           checks = {
             lgx-verify = lgxVerifyCheck;
+            app-lgx-verify = appLgxVerifyCheck;
             lcn-conform = chatUiLgx.backendModule.conformCheck;
             unit-tests = unitTests;
             qml-syntax = qmlSyntaxCheck;
@@ -442,6 +527,7 @@
             default = pkgs.runCommand "logos-chat-ui-all-checks" { } ''
               mkdir -p $out
               cat "${lgxVerifyCheck}/report.txt" > "$out/report.txt"
+              cat "${appLgxVerifyCheck}/report.txt" >> "$out/report.txt"
               cat "${unitTests}/report.txt" >> "$out/report.txt"
               cat "${qmlSyntaxCheck}/qmllint.txt" >> "$out/report.txt"
               cat "${noStoredTextCheck}/report.txt" >> "$out/report.txt"
