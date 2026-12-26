@@ -6,7 +6,7 @@
     # [G1280, B2-C1] logos-sdk-cpp provides `logos-cpp-gen schema` required by `mkLogosAppLgxPackage`
     # to stage canonical `<view>/backend.schema.cbor` alongside `<view>/backend.lcnbd`.
     logos-sdk-cpp = {
-      url = "github:logos-co/logos-sdk-cpp/8bae99a30154625f6146d8159cd5553176cf4ea1";
+      url = "github:logos-co/logos-sdk-cpp/005e104b90bec30406f40e2687e7aef055a031af";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
     };
     logos-core-nim = {
