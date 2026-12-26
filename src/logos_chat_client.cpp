@@ -122,10 +122,11 @@ ClientResult<Unit> LogosChatClient::keep_route() {
     if (closed_.load(std::memory_order_acquire)) {
         return ClientResult<Unit>::failure("not-ready", "chat_ui_backend is stopping");
     }
-    const bool again = !following_.load(std::memory_order_acquire) && !subscriptions_.empty();
-    auto kept = following_.load(std::memory_order_acquire) ? lease_.renew_if_due() : follow_events();
-    if (!kept) return from_sdk_failure<Unit>(kept.error());
-    if (again && sink_.on_events_missed) sink_.on_events_missed();
+    const bool following = following_.load(std::memory_order_acquire);  // once: an end may come at any moment
+    auto kept = following ? lease_.renew_if_due() : follow_events();
+    // A refused renewal leaves the handle, and the lease tries again by itself: nothing is lost yet.
+    if (!kept && !(following && lease_.left_ms().value_or(0u) > 0u)) return from_sdk_failure<Unit>(kept.error());
+    if (!following && std::exchange(followed_, true) && sink_.on_events_missed) sink_.on_events_missed();
     return ClientResult<Unit>::success(Unit{});
 }
 
@@ -133,6 +134,7 @@ Result<void> LogosChatClient::follow_events() {
     // The route first: an event refused on an open route is another matter than a route that does not open.
     if (auto route = lease_.route(); !route) return unexpected(std::move(route).error());
 
+    subscriptions_.clear();  // the others may live still: beside the new ones they would tell each event twice
     std::vector<Subscription> made;
     std::optional<Failure> refused, last;
     following_.store(true, std::memory_order_release);  // an end from here on is a loss

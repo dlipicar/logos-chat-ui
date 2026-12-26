@@ -74,6 +74,7 @@ private:
     std::atomic<bool> closed_{false};
     ChatEventSink sink_;
     std::atomic<bool> following_{false};  // every event's subscription is there
+    bool followed_ = false;               // and was before: what came in a gap is read again. `keep_route`'s thread's
     std::atomic<bool> refused_events_{false};  // but for some that the rules refuse
     ::logos::sdk::RouteLease lease_;
     std::vector<::logos::sdk::Subscription> subscriptions_;  // `keep_route`'s thread's, then `close`'s

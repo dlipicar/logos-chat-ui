@@ -154,6 +154,43 @@ void an_event_that_ends_alone_is_followed_again() {
     CHECK(eventually([&] { return b.stage.rc.handle(0).count("list_conversations") == 2u; }));
 }
 
+// One of them ends and the others live: the old ones go before the first new one is asked for, so nothing is told twice.
+void the_old_subscriptions_go_first() {
+    Backend b;
+    Handle& h = b.stage.rc.handle(0);
+    b.stage.rc.subscribe_code.store(LOGOS_ERR_NOT_READY);  // the first new one is refused
+    logos_subscription_id_t one = 0;
+    logos_subscription_end_handler_t tell = nullptr;
+    void* to = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(h.mu);
+        one = h.subs.begin()->first;
+        h.subs.erase(one);
+        tell = h.sub_end_cb;
+        to = h.sub_end_ud;
+    }
+    tell(one, LOGOS_ERR_MODULE, to);
+    CHECK(eventually([&] { return h.subscriptions() == 0u; }));
+    b.stage.rc.subscribe_code.store(LOGOS_OK);
+    CHECK(eventually([&] { return h.subscriptions() == kEvents; }));
+    CHECK(eventually([&] { return h.count("list_conversations") == 2u; }));  // what came in between is read
+}
+
+// The Runtime refuses the renewal twice in the last seconds and grants the open after the end: the person hears nothing.
+void a_refused_renewal_is_no_outage() {
+    Backend b;
+    const std::size_t before = b.errors();
+    b.stage.rc.renew_code.store(LOGOS_ERR_NOT_READY);
+    b.stage.rc.advance(57'000u);  // of 60 s
+    CHECK(eventually([&] { return b.stage.rc.renews.load() == 1; }));
+    b.stage.rc.advance(1'000u);  // past the lease's own pause, a quarter of what was left
+    CHECK(eventually([&] { return b.stage.rc.renews.load() == 2; }));
+    b.route_ends();
+    CHECK(eventually([&] { return b.stage.rc.handle(1).count("list_conversations") == 1u; }));
+    CHECK(b.stage.rc.handle(1).subscriptions() == kEvents);
+    CHECK(b.errors() == before);
+}
+
 // The rules refuse one event: the others go on, and a new route is asked for it again.
 void a_refused_event_stops_no_other() {
     Backend b("chat.display_name_changed_event");
@@ -201,6 +238,8 @@ int main() {
     a_refused_route_is_asked_for_with_pauses(LOGOS_ERR_NOT_READY, 3);
     a_refused_route_is_asked_for_with_pauses(LOGOS_ERR_NOT_AUTHORISED, 2);
     an_event_that_ends_alone_is_followed_again();
+    the_old_subscriptions_go_first();
+    a_refused_renewal_is_no_outage();
     a_refused_event_stops_no_other();
     a_message_sent_after_the_end_goes_once();
     the_stop_is_prompt();

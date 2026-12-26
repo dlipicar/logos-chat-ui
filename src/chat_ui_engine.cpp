@@ -23,7 +23,9 @@ inline constexpr std::chrono::milliseconds kStartBackoffMax{5000};
 
 // How often the route to chat_module is looked after [ROUTE-LEASE R6].
 inline constexpr std::chrono::milliseconds kKeepRoute{1000};
-// The pauses after `refusals` failures in a row. A denial does not pass by itself: soon it is asked for rarely.
+// The pauses after `refusals` failures in a row. A denial does not pass by itself: soon it is asked for rarely. All else
+// is asked for every 30 s as long as the backend runs, another contract too: no person can wake this backend, and a
+// chat_module with the right contract is found then.
 std::chrono::milliseconds route_pause(const std::string& code, unsigned refusals) {
     constexpr std::array<std::chrono::seconds, 6> kDenied{std::chrono::seconds{2},   std::chrono::seconds{10},
                                                           std::chrono::seconds{60},  std::chrono::seconds{120},
