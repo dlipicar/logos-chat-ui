@@ -228,6 +228,23 @@
                 ${lib.optionalString (!isDarwin) "-ldl"}
               ./test_chat_ui_backend "${chatUiLgx}/lib/libchat_ui_backend.${ext}" | tee report.txt
               grep -q 'CHAT_UI_BACKEND_TESTS_OK' report.txt
+
+              # The route to chat_module, kept over its end, against a Runtime Control that the test drives.
+              cp ${./tests/cpp/route_lease_mock.hpp} route_lease_mock.hpp
+              c++ -std=c++20 -O2 -fvisibility=hidden -Wall -Wextra -Wpedantic -Werror -pthread \
+                -I. \
+                -I${./src} \
+                -I${logosSdkCpp}/include \
+                -I${logos-view-module}/include \
+                -I${chatUiLgx.generated} \
+                -I${clientHeaders} \
+                -o test_chat_route \
+                ${./tests/cpp/test_chat_route.cpp} \
+                ${./src/logos_chat_client.cpp} \
+                ${./src/chat_utils.cpp} \
+                ${./src/chat_ui_engine.cpp}
+              ./test_chat_route | tee route-report.txt
+              grep -q 'CHAT_ROUTE_TESTS_OK' route-report.txt
             '';
             installPhase = ''
               mkdir -p $out

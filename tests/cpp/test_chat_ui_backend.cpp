@@ -122,6 +122,8 @@ public:
     int status_failures_left = 0;   // status() answers a route failure this many times
     int address_failures_left = 0;  // get_address() answers account-error this many times
     int status_calls = 0;
+    int keeps = 0;
+    std::optional<std::string> keep_refusal;  // keep_route() answers this code
     int list_convo_calls = 0;
     int get_message_calls = 0;
     std::size_t page_size = 0;      // 0: the limit asked for
@@ -140,6 +142,13 @@ public:
     void set_event_sink(chat_ui_backend::ChatEventSink s) override {
         std::lock_guard<std::mutex> lock(mu);
         sink = std::move(s);
+    }
+
+    R<Unit> keep_route() override {
+        std::lock_guard<std::mutex> lock(mu);
+        ++keeps;
+        if (keep_refusal) return R<Unit>::failure(*keep_refusal, "no chat_module provider available");
+        return R<Unit>::success(Unit{});
     }
 
     R<std::string> get_log_path() override {

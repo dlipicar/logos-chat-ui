@@ -9,7 +9,6 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -17,11 +16,14 @@
 namespace chat_ui_backend {
 
 // Concrete `IChatClient` talking to `chat_module` over Logos Core Runtime routes
-// (`RouteSet` + generated `ChatModuleClient`).
+// (`RouteSet` + generated `ChatModuleClient`). The SDK's lease holds the one route [ROUTE-LEASE R1-R7]: it renews it
+// ahead of its end, opens another one after it, and carries the events' subscriptions along.
 class LogosChatClient final : public IChatClient {
 public:
+    // `clock`: the lease's wall clock, for tests; empty: the system's.
     explicit LogosChatClient(const ::logos::sdk::Services& services,
-                             std::uint64_t call_timeout_ms = 30000u);
+                             std::uint64_t call_timeout_ms = 30000u, ::logos::sdk::WallClock clock = {});
+    LogosChatClient(::logos::sdk::RouteSet route_set, std::uint64_t call_timeout_ms, ::logos::sdk::WallClock clock);
     ~LogosChatClient() override;
 
     // Makes every call in flight, and every later one, give up at once, so a thread waiting on one
@@ -30,6 +32,7 @@ public:
     void close() noexcept;
 
     void set_event_sink(ChatEventSink sink) override;
+    ClientResult<Unit> keep_route() override;
 
     ClientResult<std::string> get_log_path() override;
     ClientResult<bool> health() override;
@@ -58,28 +61,22 @@ public:
     ClientResult<ChatStatusInfo> status() override;
 
 private:
-    ::logos::sdk::Result<::logos::sdk::Route> ensure_route(bool* was_cached = nullptr);
-    void invalidate_route(std::uint64_t route_id) noexcept;
-    void arm_subscriptions_locked(const ::logos::sdk::Route& route);
-    void clear_subscriptions_locked() noexcept;
+    ::logos::sdk::Result<void> follow_events();
 
     template <class CoreResp, class PrepareFn>
-    ::logos::sdk::Result<CoreResp> invoke_route(PrepareFn&& prepare_fn, std::uint64_t timeout_ms,
-                                                bool marked = false, bool retry_after_answer = true);
+    ::logos::sdk::Result<CoreResp> call(PrepareFn&& prepare_fn, std::uint64_t timeout_ms, bool marked = false);
+    template <class CoreResp, class PrepareFn>
+    ::logos::sdk::Result<CoreResp> call_on(const ::logos::sdk::Route& route, PrepareFn& prepare_fn,
+                                           std::uint64_t timeout_ms, bool marked);
 
     ::logos::sdk::RouteSet route_set_;
-    std::vector<std::uint8_t> schema_cbor_;
     std::uint64_t timeout_ms_ = 30000u;
     std::atomic<bool> closed_{false};
-
-    mutable std::mutex route_open_mu_;
-    mutable std::mutex route_mu_;
-    std::optional<::logos::sdk::Route> route_;
-    std::shared_ptr<std::atomic<bool>> route_alive_;
-    std::vector<::logos::sdk::Subscription> subscriptions_;
-
-    std::mutex sink_mu_;
     ChatEventSink sink_;
+    std::atomic<bool> following_{false};  // every event's subscription is there
+    std::atomic<bool> refused_events_{false};  // but for some that the rules refuse
+    ::logos::sdk::RouteLease lease_;
+    std::vector<::logos::sdk::Subscription> subscriptions_;  // `keep_route`'s thread's, then `close`'s
 };
 
 }  // namespace chat_ui_backend

@@ -153,6 +153,8 @@ struct ChatEventSink {
     std::function<void(const std::string& convo_id)> on_conversation_deleted;
     std::function<void(const ChatDeliveryStateChangedEv&)> on_delivery_state_changed;
     std::function<void(const ChatDisplayNameChangedEv&)> on_display_name_changed;
+    // The events come over a new route handle from now on: what chat_module published in between is not heard again.
+    std::function<void()> on_events_missed;
 };
 
 // Abstract client over chat_module's contract (`contracts/external/chat_module.cddl`). There are
@@ -161,7 +163,12 @@ class IChatClient {
 public:
     virtual ~IChatClient() = default;
 
+    // Set before the first `keep_route`.
     virtual void set_event_sink(ChatEventSink sink) = 0;
+    // Opens the route to chat_module and follows its events; then, about once a second, keeps the route usable: a view
+    // that only listens makes no call that would renew it. It waits for the Runtime, and one thread calls it. The
+    // pauses after a refusal are the caller's.
+    virtual ClientResult<Unit> keep_route() = 0;
 
     virtual ClientResult<std::string> get_log_path() = 0;
     virtual ClientResult<bool> health() = 0;

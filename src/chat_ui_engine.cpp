@@ -1,6 +1,8 @@
 #include "chat_ui_engine.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <set>
 #include <utility>
 #include <variant>
@@ -18,6 +20,20 @@ inline constexpr std::size_t kMaxPages = 4096u;
 // [IMPL] How soon the start is tried again after chat_module did not answer.
 inline constexpr std::chrono::milliseconds kStartBackoffFirst{250};
 inline constexpr std::chrono::milliseconds kStartBackoffMax{5000};
+
+// How often the route to chat_module is looked after [ROUTE-LEASE R6].
+inline constexpr std::chrono::milliseconds kKeepRoute{1000};
+// The pauses after `refusals` failures in a row. A denial does not pass by itself: soon it is asked for rarely.
+std::chrono::milliseconds route_pause(const std::string& code, unsigned refusals) {
+    constexpr std::array<std::chrono::seconds, 6> kDenied{std::chrono::seconds{2},   std::chrono::seconds{10},
+                                                          std::chrono::seconds{60},  std::chrono::seconds{120},
+                                                          std::chrono::seconds{240}, std::chrono::seconds{300}};
+    constexpr std::array<std::chrono::seconds, 6> kElse{std::chrono::seconds{1}, std::chrono::seconds{2},
+                                                        std::chrono::seconds{4}, std::chrono::seconds{8},
+                                                        std::chrono::seconds{16}, std::chrono::seconds{30}};
+    const std::size_t i = std::min<std::size_t>(refusals == 0u ? 0u : refusals - 1u, 5u);
+    return code == "not-authorised" ? kDenied[i] : kElse[i];
+}
 
 template <class T>
 concept HasFailureField = requires(T t) { t.failure; };
@@ -200,6 +216,7 @@ ChatUiEngine::ChatUiEngine(std::shared_ptr<IChatClient> client,
         sink.on_display_name_changed = [this](const ChatDisplayNameChangedEv& ev) {
             on_display_name_changed(ev);
         };
+        sink.on_events_missed = [this] { enqueue_async([this] { read_again(); }); };
         client_->set_event_sink(std::move(sink));
     }
 }
@@ -245,6 +262,7 @@ void ChatUiEngine::worker_loop() {
     while (true) {
         std::function<void()> task;
         bool run_start = false;
+        bool run_keep = false;
         {
             std::unique_lock<std::mutex> lock(worker_mu_);
             while (true) {
@@ -260,8 +278,14 @@ void ChatUiEngine::worker_loop() {
                     worker_queue_.pop_front();
                     break;
                 }
+                if (started_ && std::chrono::steady_clock::now() >= keep_due_) {
+                    run_keep = true;
+                    break;
+                }
                 if (start_pending_) {
                     worker_cv_.wait_until(lock, start_due_);
+                } else if (started_) {
+                    worker_cv_.wait_until(lock, keep_due_);
                 } else {
                     worker_cv_.wait(lock);
                 }
@@ -271,6 +295,8 @@ void ChatUiEngine::worker_loop() {
         try {
             if (run_start) {
                 start_attempt();
+            } else if (run_keep) {
+                keep_route();
             } else {
                 task();
             }
@@ -339,8 +365,12 @@ void ChatUiEngine::start_attempt() {
         schedule_start(start_backoff_);
     };
 
-    // Opening the route subscribes to chat_module's events, so the state read here is not older
-    // than the events that follow it.
+    // The events are followed first, so the state read here is not older than those that follow it.
+    if (auto kept = client_->keep_route(); !kept.ok) {
+        note_start_problem(failure_line("Could not reach the chat module", format_client_error(kept.error)));
+        retry();
+        return;
+    }
     auto st = client_->status();
     if (!st.ok) {
         note_start_problem(failure_line("Could not reach the chat module", format_client_error(st.error)));
@@ -378,9 +408,57 @@ void ChatUiEngine::start_attempt() {
     {
         std::lock_guard<std::mutex> lock(worker_mu_);
         start_pending_ = false;  // a delivery event that asked for another attempt meanwhile
+        started_ = true;
+        keep_due_ = std::chrono::steady_clock::now() + kKeepRoute;
     }
     start_backoff_ = std::chrono::milliseconds{0};
     last_start_problem_.clear();
+}
+
+void ChatUiEngine::keep_route() {
+    auto pause = kKeepRoute;
+    if (auto kept = client_->keep_route(); kept.ok) {
+        route_refusals_ = 0;
+    } else {
+        pause = route_pause(kept.error.code, ++route_refusals_);
+        // A route that is back at the next look is no news for the person.
+        if (route_refusals_ == 2) {
+            report_error(failure_line("Could not reach the chat module", format_client_error(kept.error)));
+        }
+    }
+    std::lock_guard<std::mutex> lock(worker_mu_);
+    keep_due_ = std::chrono::steady_clock::now() + pause;
+}
+
+// Everything the view shows of chat_module's, after a gap in its events.
+void ChatUiEngine::read_again() {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!initial_snapshot_done_) return;  // the start reads all this
+    }
+    if (auto st = client_->status(); st.ok) {
+        bool became_online = false;
+        (void)apply_delivery_state({st.value.delivery_state, st.value.detail}, became_online);
+    }
+    read_lists_again();
+}
+
+void ChatUiEngine::read_lists_again() {
+    rehydrate_and_report();
+    std::string convo_id;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        convo_id = state_.current_conversation_id;
+        if (convo_id.empty()) return;
+        state_.loaded_conversation_id.clear();
+    }
+    {
+        ::chat_ui::View_state_changed_event clear_ev;
+        clear_ev.loaded_conversation_id = std::string{};
+        emit_state_change(clear_ev);
+    }
+    (void)show_conversation_messages(convo_id);
+    (void)refresh_members();
 }
 
 std::int64_t ChatUiEngine::now_ms() const {
@@ -1547,23 +1625,7 @@ void ChatUiEngine::on_delivery_state_changed(const ChatDeliveryStateChangedEv& e
     if (start_now) schedule_start(std::chrono::milliseconds{0});
 
     if (should_resync) {
-        enqueue_async([this] {
-            rehydrate_and_report();
-            std::string convo_id;
-            {
-                std::lock_guard<std::mutex> lock(mu_);
-                convo_id = state_.current_conversation_id;
-                if (convo_id.empty()) return;
-                state_.loaded_conversation_id.clear();
-            }
-            {
-                ::chat_ui::View_state_changed_event clear_ev;
-                clear_ev.loaded_conversation_id = std::string{};
-                emit_state_change(clear_ev);
-            }
-            (void)show_conversation_messages(convo_id);
-            (void)refresh_members();
-        });
+        enqueue_async([this] { read_lists_again(); });
     }
 }
 

@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <mutex>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -83,333 +85,198 @@ ClientResult<Out> unwrap_choice_result(Result<CoreResp>&& r, ExtractOk&& extract
 
 }  // namespace
 
-LogosChatClient::LogosChatClient(const Services& services, std::uint64_t call_timeout_ms)
-    : route_set_(RouteSet::create(services)),
-      schema_cbor_(chat_ui_schemas::kChatModuleSchemaCbor.begin(),
-                   chat_ui_schemas::kChatModuleSchemaCbor.end()),
-      timeout_ms_(call_timeout_ms) {}
+LogosChatClient::LogosChatClient(const Services& services, std::uint64_t call_timeout_ms, WallClock clock)
+    : LogosChatClient(RouteSet::create(services), call_timeout_ms, std::move(clock)) {}
+
+LogosChatClient::LogosChatClient(RouteSet route_set, std::uint64_t call_timeout_ms, WallClock clock)
+    : route_set_(std::move(route_set)), timeout_ms_(call_timeout_ms) {
+    RouteRequest req;
+    req.cardinality = RouteCardinality::Single;
+    req.contract_root = ::logos::sdk::gen::doc_chat::document.root;
+    req.schema_cbor.assign(chat_ui_schemas::kChatModuleSchemaCbor.begin(),
+                           chat_ui_schemas::kChatModuleSchemaCbor.end());
+    LeaseOptions options;
+    options.clock = std::move(clock);
+    // [ROUTE-LEASE R6] The subscriptions are on the new handle by now. Nothing is replayed.
+    options.on_replaced = [this](const LeaseReplacement&) {
+        if (!following_.load(std::memory_order_acquire)) return;
+        // Another provider, or other rules, may grant what was refused: `keep_route` asks for all of them again.
+        if (refused_events_) following_.store(false, std::memory_order_release);
+        else if (sink_.on_events_missed) sink_.on_events_missed();
+    };
+    if (auto lease = route_set_.lease(req, std::move(options))) lease_ = std::move(*lease);
+}
 
 LogosChatClient::~LogosChatClient() { close(); }
 
 void LogosChatClient::close() noexcept {
     closed_.store(true, std::memory_order_release);
-    std::optional<Route> prev;
-    std::vector<Subscription> subs;
-    {
-        std::lock_guard<std::mutex> lock(route_mu_);
-        subs.swap(subscriptions_);
-        prev = std::move(route_);
-        route_.reset();
-        route_alive_.reset();
-    }
-    for (auto& s : subs) (void)s.unsubscribe();
-    if (prev) prev->release();
-    route_set_.close();
-}
-
-void LogosChatClient::set_event_sink(ChatEventSink sink) {
-    {
-        std::lock_guard<std::mutex> lock(sink_mu_);
-        sink_ = std::move(sink);
-    }
-    std::lock_guard<std::mutex> rlock(route_mu_);
-    if (route_ && route_alive_ && route_alive_->load(std::memory_order_acquire) && subscriptions_.empty()) {
-        arm_subscriptions_locked(*route_);
-    }
-}
-
-void LogosChatClient::clear_subscriptions_locked() noexcept {
-    for (auto& s : subscriptions_) (void)s.unsubscribe();
     subscriptions_.clear();
+    lease_ = {};
+    route_set_.close();  // the lease and its route too
 }
 
-void LogosChatClient::arm_subscriptions_locked(const Route& route) {
-    clear_subscriptions_locked();
-    ChatModuleClient client(route);
+void LogosChatClient::set_event_sink(ChatEventSink sink) { sink_ = std::move(sink); }
 
-    auto add_sub = [this](Result<Subscription> s) {
-        if (s) subscriptions_.push_back(std::move(*s));
+ClientResult<Unit> LogosChatClient::keep_route() {
+    if (closed_.load(std::memory_order_acquire)) {
+        return ClientResult<Unit>::failure("not-ready", "chat_ui_backend is stopping");
+    }
+    const bool again = !following_.load(std::memory_order_acquire) && !subscriptions_.empty();
+    auto kept = following_.load(std::memory_order_acquire) ? lease_.renew_if_due() : follow_events();
+    if (!kept) return from_sdk_failure<Unit>(kept.error());
+    if (again && sink_.on_events_missed) sink_.on_events_missed();
+    return ClientResult<Unit>::success(Unit{});
+}
+
+Result<void> LogosChatClient::follow_events() {
+    // The route first: an event refused on an open route is another matter than a route that does not open.
+    if (auto route = lease_.route(); !route) return unexpected(std::move(route).error());
+
+    std::vector<Subscription> made;
+    std::optional<Failure> refused, last;
+    following_.store(true, std::memory_order_release);  // an end from here on is a loss
+    refused_events_ = false;
+    const auto follow = [&](const char* event, auto subscribe) {
+        if (refused) return;
+        // Its own end [ROUTE-LEASE R6], as when more events wait than the SDK keeps: all are made again.
+        Result<Subscription> s = subscribe(
+            EndCallback([this](ErrorCode) { following_.store(false, std::memory_order_release); }));
+        if (s) {
+            made.push_back(std::move(*s));
+        } else if (s.error().code != ErrorCode::NotAuthorised && s.error().code != ErrorCode::MethodNotFound) {
+            refused = std::move(s).error();
+        } else {  // this event alone is not for us, and the others go on
+            refused_events_ = true;
+            last = std::move(s).error();
+            std::fprintf(stderr, "chat_ui_backend: chat_module's %s is refused; its changes show late\n", event);
+        }
     };
-
-    add_sub(client.subscribe_message_received_event([this](const ::chat::Message_received_event& ev) {
-        ChatEventSink sink_copy;
-        {
-            std::lock_guard<std::mutex> lock(sink_mu_);
-            sink_copy = sink_;
-        }
-        if (sink_copy.on_message_received) {
-            sink_copy.on_message_received({ev.convo_id, ev.seq, ev.timestamp_ms, ev.sender});
-        }
-    }));
-
-    add_sub(client.subscribe_message_sent_event([this](const ::chat::Message_sent_event& ev) {
-        ChatEventSink sink_copy;
-        {
-            std::lock_guard<std::mutex> lock(sink_mu_);
-            sink_copy = sink_;
-        }
-        if (sink_copy.on_message_sent) {
-            sink_copy.on_message_sent({ev.convo_id, ev.seq, ev.timestamp_ms});
-        }
-    }));
-
-    add_sub(client.subscribe_message_delivered_event([this](const ::chat::Message_delivered_event& ev) {
-        ChatEventSink sink_copy;
-        {
-            std::lock_guard<std::mutex> lock(sink_mu_);
-            sink_copy = sink_;
-        }
-        if (sink_copy.on_message_delivered) {
-            sink_copy.on_message_delivered({ev.convo_id, ev.seq});
-        }
-    }));
-
-    add_sub(client.subscribe_conversation_created_event([this](const ::chat::Conversation_created_event& ev) {
-        ChatEventSink sink_copy;
-        {
-            std::lock_guard<std::mutex> lock(sink_mu_);
-            sink_copy = sink_;
-        }
-        if (sink_copy.on_conversation_created) {
-            sink_copy.on_conversation_created({ev.convo_id, ev.is_outgoing, ev.peer_label, ev.kind});
-        }
-    }));
-
-    add_sub(client.subscribe_conversation_updated_event([this](const ::chat::Conversation_updated_event& ev) {
-        ChatEventSink sink_copy;
-        {
-            std::lock_guard<std::mutex> lock(sink_mu_);
-            sink_copy = sink_;
-        }
-        if (sink_copy.on_conversation_updated) {
-            sink_copy.on_conversation_updated(ev.convo_id);
-        }
-    }));
-
-    add_sub(client.subscribe_members_changed_event([this](const ::chat::Members_changed_event& ev) {
-        ChatEventSink sink_copy;
-        {
-            std::lock_guard<std::mutex> lock(sink_mu_);
-            sink_copy = sink_;
-        }
-        if (sink_copy.on_members_changed) {
-            sink_copy.on_members_changed(ev.convo_id);
-        }
-    }));
-
-    add_sub(client.subscribe_conversation_deleted_event([this](const ::chat::Conversation_deleted_event& ev) {
-        ChatEventSink sink_copy;
-        {
-            std::lock_guard<std::mutex> lock(sink_mu_);
-            sink_copy = sink_;
-        }
-        if (sink_copy.on_conversation_deleted) {
-            sink_copy.on_conversation_deleted(ev.convo_id);
-        }
-    }));
-
-    add_sub(client.subscribe_delivery_state_changed_event([this](const ::chat::Delivery_state_changed_event& ev) {
-        ChatEventSink sink_copy;
-        {
-            std::lock_guard<std::mutex> lock(sink_mu_);
-            sink_copy = sink_;
-        }
-        if (sink_copy.on_delivery_state_changed) {
-            sink_copy.on_delivery_state_changed({
-                enum_to_wire_string(ev.delivery_state, "stopped"),
-                ev.detail,
-            });
-        }
-    }));
-
-    add_sub(client.subscribe_display_name_changed_event([this](const ::chat::Display_name_changed_event& ev) {
-        ChatEventSink sink_copy;
-        {
-            std::lock_guard<std::mutex> lock(sink_mu_);
-            sink_copy = sink_;
-        }
-        if (sink_copy.on_display_name_changed) {
-            sink_copy.on_display_name_changed({ev.address, ev.display_name});
-        }
-    }));
-}
-
-Result<Route> LogosChatClient::ensure_route(bool* was_cached) {
-    if (was_cached) *was_cached = false;
-    if (closed_.load(std::memory_order_acquire) || !route_set_) {
-        return unexpected(Failure(ErrorCode::NotReady, "chat_ui_backend is stopping"));
-    }
-    {
-        std::lock_guard<std::mutex> lock(route_mu_);
-        if (route_ && route_alive_ && route_alive_->load(std::memory_order_acquire)) {
-            if (was_cached) *was_cached = true;
-            return *route_;
-        }
-    }
-
-    std::lock_guard<std::mutex> open_lock(route_open_mu_);
-    if (closed_.load(std::memory_order_acquire) || !route_set_) {
-        return unexpected(Failure(ErrorCode::NotReady, "chat_ui_backend is stopping"));
-    }
-    {
-        std::lock_guard<std::mutex> lock(route_mu_);
-        if (route_ && route_alive_ && route_alive_->load(std::memory_order_acquire)) {
-            if (was_cached) *was_cached = true;
-            return *route_;
-        }
-    }
-
-    RouteRequest req;
-    req.cardinality = RouteCardinality::Single;
-    req.contract_root = ::logos::sdk::gen::doc_chat::document.root;
-    req.schema_cbor = schema_cbor_;
-    // `logos-sdk-cpp` automatically assigns a per-process random-nonce `fresh_request_key()`
-    // when `request_key` is empty.
-
-    auto alive = std::make_shared<std::atomic<bool>>(true);
-    auto opened = route_set_.open_route(req, [alive](ErrorCode) {
-        alive->store(false, std::memory_order_release);
+    ChatModuleClient client(lease_);
+    follow("message_received_event", [&](EndCallback end) {
+        return client.subscribe_message_received_event([this](const ::chat::Message_received_event& ev) {
+            if (sink_.on_message_received) sink_.on_message_received({ev.convo_id, ev.seq, ev.timestamp_ms, ev.sender});
+        }, std::move(end));
     });
-    if (!opened) return unexpected(std::move(opened).error());
-
-    std::optional<Route> chosen;
-    std::optional<Failure> first_err;
-    std::vector<Route> extras;
-    for (auto& o : opened->routes) {
-        if (!o.route) {
-            if (!first_err) first_err = o.route.error();
-            continue;
-        }
-        if (!chosen) {
-            chosen = std::move(*o.route);
-        } else {
-            extras.push_back(std::move(*o.route));
-        }
+    follow("message_sent_event", [&](EndCallback end) {
+        return client.subscribe_message_sent_event([this](const ::chat::Message_sent_event& ev) {
+            if (sink_.on_message_sent) sink_.on_message_sent({ev.convo_id, ev.seq, ev.timestamp_ms});
+        }, std::move(end));
+    });
+    follow("message_delivered_event", [&](EndCallback end) {
+        return client.subscribe_message_delivered_event([this](const ::chat::Message_delivered_event& ev) {
+            if (sink_.on_message_delivered) sink_.on_message_delivered({ev.convo_id, ev.seq});
+        }, std::move(end));
+    });
+    follow("conversation_created_event", [&](EndCallback end) {
+        return client.subscribe_conversation_created_event([this](const ::chat::Conversation_created_event& ev) {
+            if (sink_.on_conversation_created) sink_.on_conversation_created({ev.convo_id, ev.is_outgoing, ev.peer_label, ev.kind});
+        }, std::move(end));
+    });
+    follow("conversation_updated_event", [&](EndCallback end) {
+        return client.subscribe_conversation_updated_event([this](const ::chat::Conversation_updated_event& ev) {
+            if (sink_.on_conversation_updated) sink_.on_conversation_updated(ev.convo_id);
+        }, std::move(end));
+    });
+    follow("members_changed_event", [&](EndCallback end) {
+        return client.subscribe_members_changed_event([this](const ::chat::Members_changed_event& ev) {
+            if (sink_.on_members_changed) sink_.on_members_changed(ev.convo_id);
+        }, std::move(end));
+    });
+    follow("conversation_deleted_event", [&](EndCallback end) {
+        return client.subscribe_conversation_deleted_event([this](const ::chat::Conversation_deleted_event& ev) {
+            if (sink_.on_conversation_deleted) sink_.on_conversation_deleted(ev.convo_id);
+        }, std::move(end));
+    });
+    follow("delivery_state_changed_event", [&](EndCallback end) {
+        return client.subscribe_delivery_state_changed_event([this](const ::chat::Delivery_state_changed_event& ev) {
+            if (sink_.on_delivery_state_changed) sink_.on_delivery_state_changed({enum_to_wire_string(ev.delivery_state, "stopped"), ev.detail});
+        }, std::move(end));
+    });
+    follow("display_name_changed_event", [&](EndCallback end) {
+        return client.subscribe_display_name_changed_event([this](const ::chat::Display_name_changed_event& ev) {
+            if (sink_.on_display_name_changed) sink_.on_display_name_changed({ev.address, ev.display_name});
+        }, std::move(end));
+    });
+    if (!refused && made.empty()) refused = std::move(last);  // nothing would ever be heard
+    if (refused) {
+        following_.store(false, std::memory_order_release);
+        return unexpected(std::move(*refused));
     }
-    for (const auto& extra : extras) extra.release();
-
-    if (!chosen) {
-        if (first_err) return unexpected(std::move(*first_err));
-        return unexpected(Failure(ErrorCode::NotReady, "no chat_module provider available"));
-    }
-
-    std::optional<Route> replaced;
-    {
-        std::lock_guard<std::mutex> lock(route_mu_);
-        clear_subscriptions_locked();
-        if (route_) replaced = std::move(route_);
-        route_ = *chosen;
-        route_alive_ = std::move(alive);
-        arm_subscriptions_locked(*route_);
-    }
-    if (replaced) replaced->release();
-    return *chosen;
-}
-
-void LogosChatClient::invalidate_route(std::uint64_t route_id) noexcept {
-    std::optional<Route> to_release;
-    {
-        std::lock_guard<std::mutex> lock(route_mu_);
-        if (route_ && route_->route_id() == route_id) {
-            clear_subscriptions_locked();
-            to_release = std::move(route_);
-            route_.reset();
-            route_alive_.reset();
-        }
-    }
-    if (to_release) to_release->release();
+    subscriptions_ = std::move(made);
+    return {};
 }
 
 // `marked`: chat_module's contract marks the response [G1035]. The SDK erases its own copies; the
 // values this call moves on its way out are the module's to erase (MODULE-KIT.md §5).
-// `retry_after_answer`: whether a stale-route answer may open a fresh route and submit again.
-// Non-idempotent calls (`send_message`, `create_conversation`, `create_group_conversation`,
-// `add_group_members`) pass false so a synthetic `TRANSPORT_ERROR` after the request left the
-// process cannot execute the operation twice [TRANSPORT §6; Fable G1035 S3]. Failures in
-// `prepare` or `submit` still retry because nothing left the process.
+//
+// The lease asks once more, on another handle, only when the first one refused the call before it reached
+// chat_module [ROUTE-LEASE R7]: nothing is sent twice.
 template <class CoreResp, class PrepareFn>
-Result<CoreResp> LogosChatClient::invoke_route(PrepareFn&& prepare_fn, std::uint64_t timeout_ms, bool marked,
-                                               bool retry_after_answer) {
-    auto is_stale_route_err = [](ErrorCode c) {
-        return c == ErrorCode::NotReady || c == ErrorCode::Transport || c == ErrorCode::NotAuthorised;
-    };
-
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        bool was_cached = false;
-        auto route = ensure_route(&was_cached);
-        if (!route) return unexpected(std::move(route).error());
-        const std::uint64_t rid = route->route_id();
-
-        struct WaitState {
-            std::mutex mu;
-            std::condition_variable cv;
-            bool done = false;
-            Result<CoreResp> result = unexpected(Failure(ErrorCode::Timeout, "chat_module call timed out"));
-            bool marked = false;
-            ~WaitState() {
-                if (marked) wipe_typed(result);
-            }
-        };
-        auto wait = std::make_shared<WaitState>();
-        wait->marked = marked;
-
-        ChatModuleClient client(*route);
-        auto prepared = prepare_fn(client, [wait](Result<CoreResp> r) {
-            {
-                std::lock_guard<std::mutex> lock(wait->mu);
-                wait->result = std::move(r);
-                wait->done = true;
-            }
-            if (wait->marked) wipe_typed(r);
-            wait->cv.notify_one();
-        });
-        if (!prepared) {
-            if (is_stale_route_err(prepared.error().code)) {
-                invalidate_route(rid);
-                if (attempt == 0 && was_cached) continue;
-            }
-            return unexpected(std::move(prepared).error());
-        }
-        if (auto sub = prepared->submit(); !sub) {
-            prepared->release();
-            if (is_stale_route_err(sub.error().code)) {
-                invalidate_route(rid);
-                if (attempt == 0 && was_cached) continue;
-            }
-            return unexpected(std::move(sub).error());
-        }
-
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms + 2000u);
-        std::unique_lock<std::mutex> lock(wait->mu);
-        while (!wait->done) {
-            const auto now = std::chrono::steady_clock::now();
-            if (closed_.load(std::memory_order_acquire) || now >= deadline) {
-                lock.unlock();
-                prepared->cancel();
-                prepared->release();
-                return closed_.load(std::memory_order_acquire)
-                           ? unexpected(Failure(ErrorCode::Cancelled, "module shutting down"))
-                           : unexpected(Failure(ErrorCode::Timeout, "chat_module call timed out"));
-            }
-            wait->cv.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(50)));
-        }
-        Result<CoreResp> out = std::move(wait->result);
-        if (marked) wipe_typed(wait->result);
-        lock.unlock();
-        prepared->release();
-
-        if (!out && is_stale_route_err(out.error().code)) {
-            invalidate_route(rid);
-            if (retry_after_answer && attempt == 0 && was_cached) continue;
-        }
-        return out;
+Result<CoreResp> LogosChatClient::call(PrepareFn&& prepare_fn, std::uint64_t timeout_ms, bool marked) {
+    if (closed_.load(std::memory_order_acquire)) {
+        return unexpected(Failure(ErrorCode::NotReady, "chat_ui_backend is stopping"));
     }
-    return unexpected(Failure(ErrorCode::NotReady, "chat_module route unavailable"));
+    return lease_.call([&](const Route& route) { return call_on<CoreResp>(route, prepare_fn, timeout_ms, marked); },
+                       timeout_ms);
+}
+
+template <class CoreResp, class PrepareFn>
+Result<CoreResp> LogosChatClient::call_on(const Route& route, PrepareFn& prepare_fn, std::uint64_t timeout_ms,
+                                          bool marked) {
+    struct WaitState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        Result<CoreResp> result = unexpected(Failure(ErrorCode::Timeout, "chat_module call timed out"));
+        bool marked = false;
+        ~WaitState() {
+            if (marked) wipe_typed(result);
+        }
+    };
+    auto wait = std::make_shared<WaitState>();
+    wait->marked = marked;
+
+    ChatModuleClient client(route);
+    auto prepared = prepare_fn(client, [wait](Result<CoreResp> r) {
+        {
+            std::lock_guard<std::mutex> lock(wait->mu);
+            wait->result = std::move(r);
+            wait->done = true;
+        }
+        if (wait->marked) wipe_typed(r);
+        wait->cv.notify_one();
+    });
+    if (!prepared) return unexpected(std::move(prepared).error());
+    if (auto sub = prepared->submit(); !sub) {
+        prepared->release();
+        return unexpected(std::move(sub).error());
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms + 2000u);
+    std::unique_lock<std::mutex> lock(wait->mu);
+    while (!wait->done) {
+        const auto now = std::chrono::steady_clock::now();
+        if (closed_.load(std::memory_order_acquire) || now >= deadline) {
+            lock.unlock();
+            prepared->cancel();
+            prepared->release();
+            return closed_.load(std::memory_order_acquire)
+                       ? unexpected(Failure(ErrorCode::Cancelled, "module shutting down"))
+                       : unexpected(Failure(ErrorCode::Timeout, "chat_module call timed out"));
+        }
+        wait->cv.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(50)));
+    }
+    Result<CoreResp> out = std::move(wait->result);
+    if (marked) wipe_typed(wait->result);
+    lock.unlock();
+    prepared->release();
+    return out;
 }
 
 ClientResult<std::string> LogosChatClient::get_log_path() {
     ::chat::Get_log_path_request req;
-    auto r = invoke_route<::chat::Get_log_path_response>(
+    auto r = call<::chat::Get_log_path_response>(
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_get_log_path(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
@@ -421,7 +288,7 @@ ClientResult<std::string> LogosChatClient::get_log_path() {
 ClientResult<bool> LogosChatClient::health() {
     ::chat::Health_request req;
     const std::uint64_t health_timeout_ms = 5000u;
-    auto r = invoke_route<::chat::Health_response>(
+    auto r = call<::chat::Health_response>(
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_health(req, health_timeout_ms, std::forward<decltype(cb)>(cb));
         },
@@ -432,7 +299,7 @@ ClientResult<bool> LogosChatClient::health() {
 
 ClientResult<std::string> LogosChatClient::get_address() {
     ::chat::Get_address_request req;
-    auto r = invoke_route<::chat::Get_address_response>(
+    auto r = call<::chat::Get_address_response>(
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_get_address(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
@@ -444,7 +311,7 @@ ClientResult<std::string> LogosChatClient::get_address() {
 ClientResult<std::string> LogosChatClient::get_display_name(const std::string& address) {
     ::chat::Get_display_name_request req;
     req.address = address;
-    auto r = invoke_route<::chat::Get_display_name_response>(
+    auto r = call<::chat::Get_display_name_response>(
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_get_display_name(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
@@ -456,7 +323,7 @@ ClientResult<std::string> LogosChatClient::get_display_name(const std::string& a
 ClientResult<Unit> LogosChatClient::set_display_name(const std::string& display_name) {
     ::chat::Set_display_name_request req;
     req.display_name = display_name;
-    auto r = invoke_route<::chat::Set_display_name_response>(
+    auto r = call<::chat::Set_display_name_response>(
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_set_display_name(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
@@ -467,11 +334,11 @@ ClientResult<Unit> LogosChatClient::set_display_name(const std::string& display_
 ClientResult<std::string> LogosChatClient::create_conversation(const std::string& peer_address) {
     ::chat::Create_conversation_request req;
     req.peer_address = peer_address;
-    auto r = invoke_route<::chat::Create_conversation_response>(
+    auto r = call<::chat::Create_conversation_response>(
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_create_conversation(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
-        timeout_ms_, false, false);
+        timeout_ms_);
     return unwrap_choice_result<std::string>(std::move(r), [](const auto& ok) { return ok.convo_id; });
 }
 
@@ -482,11 +349,11 @@ ClientResult<std::string> LogosChatClient::create_group_conversation(const std::
     const WipeAtEnd<::chat::Create_group_conversation_request> wipe_req(req, true);
     req.name = name;
     req.desc = desc;
-    auto r = invoke_route<::chat::Create_group_conversation_response>(
+    auto r = call<::chat::Create_group_conversation_response>(
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_create_group_conversation(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
-        timeout_ms_, false, false);
+        timeout_ms_);
     return unwrap_choice_result<std::string>(std::move(r), [](const auto& ok) { return ok.convo_id; });
 }
 
@@ -495,11 +362,11 @@ ClientResult<Unit> LogosChatClient::add_group_members(const std::string& convo_i
     ::chat::Add_group_members_request req;
     req.convo_id = convo_id;
     req.peer_addresses = peer_addresses;
-    auto r = invoke_route<::chat::Add_group_members_response>(
+    auto r = call<::chat::Add_group_members_response>(
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_add_group_members(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
-        timeout_ms_, false, false);
+        timeout_ms_);
     return unwrap_choice_result<Unit>(std::move(r), [](const auto&) { return Unit{}; });
 }
 
@@ -510,7 +377,7 @@ ClientResult<ChatConversationPage> LogosChatClient::list_conversations(std::opti
     req.limit = limit;
     // Marked response [G1035]: the texts are copied into `SensitiveText`s, and the generated
     // response is wiped when this scope ends.
-    auto r = invoke_route<::chat::List_conversations_response>(
+    auto r = call<::chat::List_conversations_response>(
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_list_conversations(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
@@ -562,7 +429,7 @@ ClientResult<ChatMessagePage> LogosChatClient::get_messages(const std::string& c
     req.before = before;
     req.limit = limit;
     // Marked response [G1035].
-    auto r = invoke_route<::chat::Get_messages_response>(
+    auto r = call<::chat::Get_messages_response>(
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_get_messages(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
@@ -582,7 +449,7 @@ ClientResult<ChatMessageInfo> LogosChatClient::get_message(const std::string& co
     req.convo_id = convo_id;
     req.seq = seq;
     // Marked response [G1035].
-    auto r = invoke_route<::chat::Get_message_response>(
+    auto r = call<::chat::Get_message_response>(
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_get_message(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
@@ -595,7 +462,7 @@ ClientResult<ChatMessageInfo> LogosChatClient::get_message(const std::string& co
 ClientResult<std::vector<ChatGroupMemberInfo>> LogosChatClient::list_group_members(const std::string& convo_id) {
     ::chat::List_group_members_request req;
     req.convo_id = convo_id;
-    auto r = invoke_route<::chat::List_group_members_response>(
+    auto r = call<::chat::List_group_members_response>(
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_list_group_members(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
@@ -612,7 +479,7 @@ ClientResult<std::vector<ChatGroupMemberInfo>> LogosChatClient::list_group_membe
 ClientResult<std::string> LogosChatClient::get_debug_data(const std::string& convo_id) {
     ::chat::Get_debug_data_request req;
     req.convo_id = convo_id;
-    auto r = invoke_route<::chat::Get_debug_data_response>(
+    auto r = call<::chat::Get_debug_data_response>(
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_get_debug_data(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
@@ -626,11 +493,11 @@ ClientResult<std::uint64_t> LogosChatClient::send_message(const std::string& con
     const WipeAtEnd<::chat::Send_message_request> wipe_req(req, true);
     req.convo_id = convo_id;
     req.content = content;
-    auto r = invoke_route<::chat::Send_message_response>(
+    auto r = call<::chat::Send_message_response>(
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_send_message(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
-        timeout_ms_, false, false);
+        timeout_ms_);
     return unwrap_choice_result<std::uint64_t>(std::move(r), [](const auto& ok) { return ok.seq; });
 }
 
@@ -641,7 +508,7 @@ ClientResult<Unit> LogosChatClient::set_conversation_nickname(const std::string&
     const WipeAtEnd<::chat::Set_conversation_nickname_request> wipe_req(req, true);
     req.convo_id = convo_id;
     req.nickname = nickname;
-    auto r = invoke_route<::chat::Set_conversation_nickname_response>(
+    auto r = call<::chat::Set_conversation_nickname_response>(
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_set_conversation_nickname(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
@@ -652,7 +519,7 @@ ClientResult<Unit> LogosChatClient::set_conversation_nickname(const std::string&
 ClientResult<Unit> LogosChatClient::delete_conversation(const std::string& convo_id) {
     ::chat::Delete_conversation_request req;
     req.convo_id = convo_id;
-    auto r = invoke_route<::chat::Delete_conversation_response>(
+    auto r = call<::chat::Delete_conversation_response>(
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_delete_conversation(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },
@@ -662,7 +529,7 @@ ClientResult<Unit> LogosChatClient::delete_conversation(const std::string& convo
 
 ClientResult<ChatStatusInfo> LogosChatClient::status() {
     ::chat::Status_request req;
-    auto r = invoke_route<::chat::Status_response>(
+    auto r = call<::chat::Status_response>(
         [&](ChatModuleClient& c, auto&& cb) {
             return c.prepare_status(req, timeout_ms_, std::forward<decltype(cb)>(cb));
         },

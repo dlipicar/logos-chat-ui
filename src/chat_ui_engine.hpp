@@ -157,6 +157,12 @@ private:
     void start_attempt();
     void note_start_problem(const std::string& problem);
 
+    // After the start (worker thread): the route is kept while nothing else happens, and what a gap in the events may
+    // have hidden is read again.
+    void keep_route();
+    void read_again();
+    void read_lists_again();
+
     void emit_state_change(const ::chat_ui::View_state_changed_event& ev) const;
     void report_error(const std::string& message);
     void report_failure(const std::string& action, const std::string& reason);
@@ -243,6 +249,9 @@ private:
     std::chrono::steady_clock::time_point start_due_{};
     std::chrono::milliseconds start_backoff_{0};
     std::string last_start_problem_;
+    bool started_ = false;  // the start is done, and the route is looked after from now on
+    std::chrono::steady_clock::time_point keep_due_{};
+    unsigned route_refusals_ = 0;  // in a row (worker thread)
     std::thread worker_thread_;
 };
 
