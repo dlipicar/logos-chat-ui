@@ -1266,7 +1266,7 @@ struct CabiHarness {
         return not_served("materialize_route");
     }
     static logos_result_t stub_conn(const logos_runtime_control_binding_t*, const std::uint8_t*, std::size_t,
-                                    const std::uint8_t[32], logos_runtime_control_binding_t*, std::uint64_t*) {
+                                    const std::uint8_t[32], logos_runtime_control_binding_t*) {
         const Inside in;
         return not_served("connect_remote");
     }
