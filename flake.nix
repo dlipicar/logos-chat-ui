@@ -2,15 +2,15 @@
   description = "logos-chat-ui v2 — Sandboxed Qt-free C++20 chat_ui_backend + authentic upstream QML UI (.lgx v1) for Logos Basecamp";
 
   inputs = {
-    logos-sdk-common.url = "github:logos-co/logos-sdk-common/acbae8c170d7485008c27a725edd342b4a0fde24";
+    logos-sdk-common.url = "github:logos-co/logos-sdk-common/c38d1503e55884950caa6f3179025ba713ceba78";
     # [G1280, B2-C1] logos-sdk-cpp provides `logos-cpp-gen schema` required by `mkLogosAppLgxPackage`
     # to stage canonical `<view>/backend.schema.cbor` alongside `<view>/backend.lcnbd`.
     logos-sdk-cpp = {
-      url = "github:logos-co/logos-sdk-cpp/005e104b90bec30406f40e2687e7aef055a031af";
+      url = "github:logos-co/logos-sdk-cpp/57a920ff827bf640c9af0016dd66e86470f574bc";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
     };
     logos-core-nim = {
-      url = "github:logos-co/logos-core-nim/e35ac5bf049ae93f2849d9071311e5ae782f1665";
+      url = "github:logos-co/logos-core-nim/2a7994a6f2f0731891ff75cbc48d6e01d647edf9";
       inputs.logos-sdk-common.follows = "logos-sdk-common";
     };
     logos-view-module = {
