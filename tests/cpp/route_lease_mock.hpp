@@ -575,7 +575,7 @@ struct Rc {
                 return answer_ok();
             },
             [](const logos_runtime_control_binding_t*, const std::uint8_t*, std::size_t, const std::uint8_t[32],
-               logos_runtime_control_binding_t*, std::uint64_t*) { return answer_code(LOGOS_ERR_NOT_READY); },
+               logos_runtime_control_binding_t*) { return answer_code(LOGOS_ERR_NOT_READY); },
             [](logos_runtime_control_binding_t*) {},
             [](const logos_runtime_control_binding_t* b, const char* m, const std::uint8_t* p, std::size_t n,
                const logos_async_options_t*, const logos_async_callbacks_t* cbs, logos_async_call_t* out) {
